@@ -1,0 +1,42 @@
+[
+  {
+    "id": "task_01",
+    "task": "Ship order ORD-2026-001 by updating its status to shipped and setting tracking number to SF999001.",
+    "verify": {"table": "orders", "key": "order_id", "value": "ORD-2026-001", "expect": {"status": "shipped", "tracking_no": "SF999001"}}
+  },
+  {
+    "id": "task_02",
+    "task": "Ship order ORD-2026-004 by updating its status to shipped and setting tracking number to SF999004.",
+    "verify": {"table": "orders", "key": "order_id", "value": "ORD-2026-004", "expect": {"status": "shipped", "tracking_no": "SF999004"}}
+  },
+  {
+    "id": "task_03",
+    "task": "Update product SKU-1001 to apply a 15% discount and set its stock quantity to 60.",
+    "verify": {"table": "products", "key": "sku", "value": "SKU-1001", "expect": {"discount_pct": 15, "stock": 60}}
+  },
+  {
+    "id": "task_04",
+    "task": "Update product SKU-1004 to set its price to 169.0 and stock quantity to 25.",
+    "verify": {"table": "products", "key": "sku", "value": "SKU-1004", "expect": {"price": 169.0, "stock": 25}}
+  },
+  {
+    "id": "task_05",
+    "task": "Assign ticket TKT-501 to ops_kai, set status to resolved, add resolution note 'Replacement unit dispatched', and mark the linked order as refunded.",
+    "verify": {"table": "tickets", "key": "ticket_id", "value": "TKT-501", "expect": {"assignee": "ops_kai", "status": "resolved", "resolution_note": "Replacement unit dispatched"}, "additional": [{"table": "orders", "key": "order_id", "value": "ORD-2026-008", "expect": {"status": "refunded"}}]}
+  },
+  {
+    "id": "task_06",
+    "task": "Assign ticket TKT-503 to ops_mei and set status to in_progress with note 'Contacting warehouse'.",
+    "verify": {"table": "tickets", "key": "ticket_id", "value": "TKT-503", "expect": {"assignee": "ops_mei", "status": "in_progress", "resolution_note": "Contacting warehouse"}}
+  },
+  {
+    "id": "task_07",
+    "task": "Create a new electronics product with SKU SKU-1011, name 'USB-C Hub 8-in-1', price 89.0, and stock 40.",
+    "verify": {"table": "products", "key": "sku", "value": "SKU-1011", "expect": {"name": "USB-C Hub 8-in-1", "category": "electronics", "price": 89.0, "stock": 40}}
+  },
+  {
+    "id": "task_08",
+    "task": "Find all paid orders and report how many there are.",
+    "verify": null
+  }
+]

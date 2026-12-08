@@ -1,0 +1,19 @@
+/.cache/
+
+# Local secrets and machine metadata
+.env
+.env.*
+!.env.example
+.DS_Store
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.so
+
+# Local experiment output
+/logs/
+/error.log
+
+# Local service databases
+*.db

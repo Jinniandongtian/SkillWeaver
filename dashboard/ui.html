@@ -1,0 +1,1112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SkillWeaver 可观测与控制面板 v1</title>
+  <script>
+    // 在首帧渲染前应用主题，避免深色/浅色闪烁
+    (function () {
+      try {
+        const saved = localStorage.getItem('sw-theme');
+        const theme = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+        document.documentElement.setAttribute('data-theme', theme);
+      } catch (e) { document.documentElement.setAttribute('data-theme', 'dark'); }
+    })();
+  </script>
+  <style>
+    :root, [data-theme="dark"] {
+      --bg: #0f172a; --panel: #1e293b; --panel-2: #0b1220; --border: #334155;
+      --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --green: #22c55e;
+      --amber: #f59e0b; --red: #ef4444; --purple: #a855f7;
+      --header-bg: #020617; --header-text: #fff; --th-bg: rgba(15,23,42,.5);
+      --row-hover: rgba(56,189,248,.04); --bar-track: #0f172a; --mask: rgba(2,6,23,.7);
+      --btn-primary: #0284c7; --btn-primary-hover: #0369a1;
+      --btn-secondary: #334155; --btn-secondary-hover: #475569; --btn-danger: #dc2626;
+      --code-text: #e2e8f0; --error-text: #f87171;
+      --b-green-fg: #4ade80; --b-amber-fg: #fbbf24; --b-red-fg: #f87171;
+      --b-blue-fg: #38bdf8; --b-purple-fg: #c084fc;
+      color-scheme: dark;
+    }
+    [data-theme="light"] {
+      --bg: #f1f5f9; --panel: #ffffff; --panel-2: #f8fafc; --border: #cbd5e1;
+      --text: #0f172a; --muted: #64748b; --accent: #0284c7; --green: #16a34a;
+      --amber: #d97706; --red: #dc2626; --purple: #9333ea;
+      --header-bg: #ffffff; --header-text: #0f172a; --th-bg: #f1f5f9;
+      --row-hover: rgba(2,132,199,.06); --bar-track: #e2e8f0; --mask: rgba(15,23,42,.45);
+      --btn-primary: #0284c7; --btn-primary-hover: #0369a1;
+      --btn-secondary: #e2e8f0; --btn-secondary-hover: #cbd5e1; --btn-danger: #dc2626;
+      --code-text: #0f172a; --error-text: #dc2626;
+      --b-green-fg: #15803d; --b-amber-fg: #b45309; --b-red-fg: #b91c1c;
+      --b-blue-fg: #0369a1; --b-purple-fg: #7e22ce;
+      color-scheme: light;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); transition: background .2s ease, color .2s ease; }
+    header { background: var(--header-bg); border-bottom: 1px solid var(--border); padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; position: sticky; top: 0; z-index: 20; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .brand span.tag { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(56,189,248,.15); color: var(--accent); border: 1px solid rgba(56,189,248,.35); }
+    .tabs { display: flex; gap: 8px; }
+    .tab-btn { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
+    .tab-btn.active { background: var(--panel); color: var(--header-text); border-color: var(--border); }
+    .tab-btn:hover { color: var(--header-text); }
+    main { max-width: 1320px; margin: 20px auto; padding: 0 20px 60px; }
+    .section { display: none; }
+    .section.active { display: block; }
+    .toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    select, input, textarea { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 13px; }
+    button.btn { background: var(--btn-primary); color: #fff; border: none; border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    button.btn:hover { background: var(--btn-primary-hover); }
+    button.btn.secondary { background: var(--btn-secondary); color: var(--text); }
+    button.btn.secondary:hover { background: var(--btn-secondary-hover); }
+    button.btn.danger { background: var(--btn-danger); }
+    button.btn.sm { padding: 4px 10px; font-size: 12px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .kpi .label { font-size: 12px; color: var(--muted); }
+    .kpi .val { font-size: 24px; font-weight: 700; margin-top: 6px; }
+    .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 4px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    .card h3 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+    .utility-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:12px; margin:12px 0; }
+    .utility-fields label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--muted); }
+    fieldset { border:1px solid var(--border); border-radius:8px; padding:12px; margin:12px 0; min-width:0; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .table-scroll { overflow-x:auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; background: var(--th-bg); }
+    tr:hover td { background: var(--row-hover); }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; margin-right: 4px; }
+    .b-green { background: rgba(34,197,94,.16); color: var(--b-green-fg); border: 1px solid rgba(34,197,94,.3); }
+    .b-amber { background: rgba(245,158,11,.16); color: var(--b-amber-fg); border: 1px solid rgba(245,158,11,.3); }
+    .b-red { background: rgba(239,68,68,.16); color: var(--b-red-fg); border: 1px solid rgba(239,68,68,.3); }
+    .b-blue { background: rgba(56,189,248,.16); color: var(--b-blue-fg); border: 1px solid rgba(56,189,248,.3); }
+    .b-purple { background: rgba(168,85,247,.16); color: var(--b-purple-fg); border: 1px solid rgba(168,85,247,.3); }
+    .b-muted { background: rgba(148,163,184,.12); color: var(--muted); border: 1px solid rgba(148,163,184,.28); }
+    .tip-wrap { position: relative; display: inline-block; cursor: help; }
+    .tip-box {
+      visibility: hidden; opacity: 0; pointer-events: none; transition: opacity .15s ease;
+      position: absolute; top: calc(100% + 8px); left: 0; width: 320px; z-index: 40;
+      background: var(--panel); color: var(--text); border: 1px solid var(--accent);
+      border-radius: 10px; padding: 10px 12px; box-shadow: 0 12px 28px rgba(0,0,0,.35);
+      font-size: 12px; line-height: 1.5; font-weight: 400; text-align: left;
+    }
+    .tip-wrap:hover .tip-box { visibility: visible; opacity: 1; }
+    .tip-title { font-weight: 700; color: var(--header-text); margin-bottom: 4px; }
+    .tip-solve { color: var(--b-green-fg); margin-top: 4px; }
+    .tip-ref { color: var(--muted); font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; margin-top: 4px; }
+    pre.code { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 12px; line-height: 1.5; color: var(--code-text); margin: 8px 0 0; }
+    .bar-wrap { width: 110px; height: 8px; background: var(--bar-track); border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }
+    .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+    .drawer-mask { position: fixed; inset: 0; background: var(--mask); display: none; justify-content: flex-end; z-index: 50; }
+    .drawer-mask.open { display: flex; }
+    .drawer { width: min(860px, 95vw); height: 100vh; background: var(--bg); border-left: 1px solid var(--border); padding: 20px; overflow-y: auto; }
+    .step-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+    .step-img { max-width: 100%; border-radius: 6px; border: 1px solid var(--border); margin-top: 8px; }
+    .checkbox-row { display: flex; gap: 14px; flex-wrap: wrap; margin: 8px 0; font-size: 13px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .header-actions { display: flex; align-items: center; gap: 8px; }
+    .theme-toggle { display: inline-flex; align-items: center; gap: 6px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .theme-toggle:hover { border-color: var(--accent); color: var(--accent); }
+    .theme-toggle .icon { font-size: 14px; line-height: 1; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>SkillWeaver Control Center</span>
+    <span class="tag">v1 · Observability + Ops</span>
+  </div>
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('skills', this)">1. 技能库总览</button>
+    <button class="tab-btn" onclick="switchTab('evolution', this)">2. 演化时间线</button>
+    <button class="tab-btn" onclick="switchTab('eval', this)">3. 任务与消融对比</button>
+    <button class="tab-btn" onclick="switchTab('control', this)">4. 实时控制台</button>
+  </div>
+  <div class="header-actions">
+    <button id="themeToggle" class="theme-toggle" onclick="toggleTheme()" title="切换浅色 / 深色主题">
+      <span class="icon" id="themeIcon">🌙</span><span id="themeLabel">深色</span>
+    </button>
+    <button class="btn secondary sm" onclick="refreshAll()">刷新数据</button>
+  </div>
+</header>
+
+<main>
+  <!-- 顶部探索批次选择器（Tab 1 & Tab 2 共用） -->
+  <div id="runSelectorBar" class="toolbar">
+    <label class="muted">当前查看的探索实验：</label>
+    <select id="runSelect" onchange="loadSelectedRun()"></select>
+    <span id="runFlags" class="muted"></span>
+  </div>
+
+  <!-- TAB 1: 技能库总览 -->
+  <section id="tab-skills" class="section active">
+    <div id="kpiGrid" class="kpi-grid"></div>
+    <div id="utilityStatus" class="card muted"></div>
+    <div class="card">
+      <h3>
+        <span>已沉淀技能清单（Skill Registry）</span>
+        <span id="kbPrefixLabel" class="muted"></span>
+      </h3>
+      <div class="table-scroll"><table>
+        <thead>
+          <tr><th>技能名</th><th>状态</th><th>版本 / 测试次数</th><th>参数签名</th><th>功能摘要</th><th>效用画像</th><th>操作</th></tr>
+        </thead>
+        <tbody id="skillsTableBody"></tbody>
+      </table></div>
+    </div>
+    <div id="skillCodeCard" class="card" style="display:none;">
+      <h3>
+        <span id="skillCodeTitle"></span>
+        <button class="btn secondary sm" onclick="document.getElementById('skillCodeCard').style.display='none'">收起面板</button>
+      </h3>
+      <div id="skillEvents" class="muted" style="margin-bottom:8px;"></div>
+      <div id="skillVersionsBox" style="margin-bottom:12px;"></div>
+      <pre id="skillCodePre" class="code"></pre>
+    </div>
+  </section>
+
+  <!-- TAB 2: 演化时间线 -->
+  <section id="tab-evolution" class="section">
+    <div class="card">
+      <h3>
+        <span>本实验版本改动与特性清单（Version Feature Diff · 悬停顶部徽章也可速查）</span>
+        <button class="btn secondary sm" onclick="const el=document.getElementById('featureDiffWrap'); el.style.display=el.style.display==='none'?'block':'none';">展开 / 收起</button>
+      </h3>
+      <div id="featureDiffWrap">
+        <table>
+          <thead>
+            <tr><th>特性模块</th><th>状态</th><th>具体做了什么 & 解决原版什么坑</th><th>本批次生效统计</th><th>核心代码</th></tr>
+          </thead>
+          <tbody id="featureDiffBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>站点探测能力图谱（SiteProbe）</h3>
+        <div id="siteMapBox" class="muted">未启用或无数据</div>
+      </div>
+      <div class="card">
+        <h3>失败负向台账（NegativeLedger）</h3>
+        <div id="negLedgerBox" class="muted">无失败记录</div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>逐轮迭代演化 Diff（Explore / Test -> 新增技能 / 护栏拦截）</h3>
+      <table>
+        <thead>
+          <tr><th>轮次</th><th>模式</th><th>任务</th><th>步数</th><th>Token</th><th>结果</th><th>护栏 / 检索</th><th>本轮技能增量</th><th>回放</th></tr>
+        </thead>
+        <tbody id="itersTableBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 3: 任务集与消融对比 -->
+  <section id="tab-eval" class="section">
+    <div class="card">
+      <h3>跨实验消融对比汇总（自动扫描 logs/eval_* · 支持 UI v2 Exp 3A/3B/3C 自愈对比）</h3>
+      <table>
+        <thead>
+          <tr><th>实验组</th><th>挂载技能库</th><th>UI / 自愈模式</th><th>成功率</th><th>平均步数</th><th>平均耗时</th><th>平均 Token</th><th>救场 / AST热修</th></tr>
+        </thead>
+        <tbody id="evalSummaryBody"></tbody>
+      </table>
+    </div>
+    <div id="hotfixLogCard" class="card" style="display:none;">
+      <h3>生产期单步自愈与 AST 定点热修日志（Stagehand Self-Healing Hotfix）</h3>
+      <table>
+        <thead>
+          <tr><th>实验组</th><th>触发任务</th><th>技能 & 版本跃迁</th><th>原语句 → 新定位器</th><th>状态</th></tr>
+        </thead>
+        <tbody id="hotfixLogBody"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h3>基准任务集（tasks.json）与逐题表现矩阵（点击单元格可回放轨迹）</h3>
+      <table>
+        <thead id="taskMatrixHead"></thead>
+        <tbody id="taskMatrixBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: 实时控制台 -->
+  <section id="tab-control" class="section">
+    <div class="grid-2">
+      <div class="card">
+        <h3>
+          <span>靶场状态（mock_ops_admin :8000）</span>
+          <button class="btn secondary sm" onclick="loadTargetState()">刷新靶场</button>
+        </h3>
+        <div id="targetStatusBox" class="muted">检测中...</div>
+        <div class="toolbar" style="margin-top:12px; margin-bottom:0;">
+          <button class="btn danger sm" onclick="resetTargetDB()">重置 SQLite 数据库</button>
+          <button class="btn sm" onclick="setUiVersion('v1')">切换前端 UI v1</button>
+          <button class="btn secondary sm" onclick="setUiVersion('v2')">切换前端 UI v2（模拟改版）</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>后台实验执行器</span>
+          <button class="btn danger sm" onclick="stopJob()">停止当前任务</button>
+        </h3>
+        <div id="jobStatusBox" class="muted">空闲</div>
+        <pre id="jobLogPre" class="code" style="max-height:200px; overflow-y:auto;">暂无运行日志</pre>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3>一键启动自进化探索（explore.py）</h3>
+        <div class="toolbar">
+          <select id="expTargetSite" onchange="onExploreTargetChange()">
+            <option value="http://127.0.0.1:8000" selected>目标: OpsAdmin (:8000)</option>
+            <option value="http://127.0.0.1:8003">目标: WebShop 公认基准 (:8003 · 自动拉起)</option>
+          </select>
+          <select id="expLmSelect" title="选择探索使用的 LLM 模型（自动按 .env 路由智谱 / DeepSeek）"></select>
+          <select id="expKbSelect" title="热启动继承已有技能库与 skill_store 版本库（含历史回归用例）"></select>
+          <input id="expOutName" type="text" value="explore_mock_ops_v5" placeholder="输出目录名" />
+          <input id="expIters" type="number" value="8" min="1" max="50" style="width:70px;" />
+          <span class="muted">轮</span>
+        </div>
+        <div class="checkbox-row">
+          <label><input id="chkProbe" type="checkbox" checked /> SiteProbe</label>
+          <label><input id="chkLedger" type="checkbox" checked /> NegativeLedger</label>
+          <label><input id="chkGround" type="checkbox" checked /> ExploreGrounding</label>
+          <label><input id="chkGuard" type="checkbox" checked /> LoopGuard</label>
+          <label><input id="chkHybrid" type="checkbox" checked /> HybridRAG</label>
+          <label><input id="chkAstGate" type="checkbox" checked /> ASTQualityGate</label>
+          <label><input id="chkReplayGate" type="checkbox" checked onchange="syncUtilityOptions()" /> ReplayGate</label>
+          <label id="lblWebshopCurriculum" title="仅使用 WebShop train split（与 test 严格零重叠）按两阶段课程探索，并附客观 Hard Reward 校验">
+            <input id="chkWebshopCurriculum" type="checkbox" disabled onchange="onWebshopCurriculumToggle()" /> WebShop Train 课程探索（严隔 test）
+          </label>
+          <span id="curriculumSeedWrap" style="display:none; font-size:12px;" class="muted">
+            Seed: <input id="expCurriculumSeed" type="number" value="42" min="0" max="999999" style="width:68px; padding:2px 6px;" />
+          </span>
+        </div>
+        <div>
+          <label><input id="chkUtility" type="checkbox" checked disabled onchange="syncUtilityOptions()" /> 技能效用体检与淘汰</label>
+          <p id="utilityHint" class="muted">启用 WebShop Train 课程和 ReplayGate 后可使用。</p>
+          <fieldset id="utilityOptions" disabled>
+            <legend>训练期体检</legend>
+            <div class="utility-fields">
+              <label>体检间隔（轮）<input id="utilityEvery" type="number" value="5" min="1" max="50" required onchange="syncUtilityOptions()" /></label>
+              <label>固定 train-val 题数<input id="utilitySize" type="number" value="15" min="1" max="100" required onchange="syncUtilityOptions()" /></label>
+            </div>
+            <div class="checkbox-row">
+              <label><input id="utilityToxic" type="checkbox" checked /> 毒技能降级</label>
+              <label><input id="utilityZombie" type="checkbox" checked /> 僵尸技能清理</label>
+              <label><input id="utilityDominance" type="checkbox" checked /> 同层支配淘汰</label>
+            </div>
+            <details>
+              <summary>评分权重与判定参数</summary>
+              <div class="utility-fields">
+                <label>收益权重 w₁<input id="utilityRewardWeight" type="number" value="1" min="0" step="any" required /></label>
+                <label>健康权重 w₂<input id="utilityHealthWeight" type="number" value="0.2" min="0" step="any" required /></label>
+                <label>步数权重 w₃<input id="utilityStepsWeight" type="number" value="0.1" min="0" step="any" required /></label>
+                <label>Token 权重 w₄<input id="utilityTokensWeight" type="number" value="0.1" min="0" step="any" required /></label>
+                <label>步数尺度 S₀<input id="utilityStepScale" type="number" value="10" min="0.001" step="any" required /></label>
+                <label>Token 尺度 T₀<input id="utilityTokenScale" type="number" value="10000" min="0.001" step="any" required /></label>
+                <label>空返回惩罚 λ<input id="utilityEmptyPenalty" type="number" value="0.5" min="0" step="any" required /></label>
+                <label>支配语义相似度<input id="utilitySimilarity" type="number" value="0.85" min="0" max="1" step="any" required /></label>
+                <label>毒技能最少调用数<input id="utilityMinCalls" type="number" value="3" min="3" max="1000" required /></label>
+              </div>
+            </details>
+            <p class="muted">B₀ 为空技能库直接生成代码。train-val 从探索题池中保留；Test 只读。僵尸清理要求暴露 ≥8 次且零调用。</p>
+          </fieldset>
+        </div>
+        <button class="btn" onclick="startExploreJob()">启动探索任务</button>
+      </div>
+
+      <div class="card">
+        <h3>运行冻结技能库评测</h3>
+        <div class="toolbar">
+          <input id="evalOutName" type="text" value="eval_exp3c_uiv2_self_heal" placeholder="输出目录名" />
+          <select id="evalLmSelect" title="选择评测使用的 LLM 模型（自动按 .env 路由智谱 / DeepSeek）"></select>
+          <select id="evalKbSelect"></select>
+          <select id="evalUiVersion">
+            <option value="">UI: 沿用当前</option>
+            <option value="v1">UI v1（原版前端）</option>
+            <option value="v2">UI v2（模拟改版）</option>
+          </select>
+          <select id="evalRetMode">
+            <option value="hybrid_rerank" selected>检索: Hybrid RAG + Rerank</option>
+            <option value="hybrid_rrf">检索: Hybrid RRF</option>
+            <option value="dense">检索: Dense Only</option>
+            <option value="bm25">检索: BM25 Only</option>
+            <option value="llm">检索: 原版 LLM 硬挑</option>
+          </select>
+        </div>
+        <div class="checkbox-row">
+          <label><input id="chkEvalGuard" type="checkbox" checked /> LoopGuard 熔断</label>
+          <label><input id="chkEvalRecovery" type="checkbox" /> 单步救场（Exp 3B）</label>
+          <label title="正式评估冻结技能库"><input id="chkEvalSelfHeal" type="checkbox" disabled /> 正式评估冻结技能库</label>
+          <label><input id="chkEvalFastPath" type="checkbox" /> Fast/Slow 双路径（0 Vision）</label>
+          <label><input id="chkEvalKvCache" type="checkbox" checked /> KV-Cache 冻结前缀</label>
+        </div>
+        <div class="toolbar" style="margin-bottom:8px;">
+          <label class="muted">评测基准：</label>
+          <select id="evalBenchmarkType" onchange="onEvalBenchmarkChange()">
+            <option value="eval" selected>OpsAdmin (8 题 + UI v1/v2)</option>
+            <option value="eval_webshop">WebShop Princeton 官方 1,000 商品</option>
+          </select>
+          <select id="evalWebshopNum" style="display:none;" title="WebShop 评测题数">
+            <option value="10">10 题 (快速)</option>
+            <option value="20" selected>20 题 (标准)</option>
+            <option value="30">30 题 (进阶)</option>
+            <option value="50">50 题 (论文级)</option>
+            <option value="100">100 题 (扩展)</option>
+          </select>
+          <label class="muted">安全门控：</label>
+          <select id="evalSafetyPolicy">
+            <option value="audit" selected>audit（审计记账放行）</option>
+            <option value="dry_run">dry_run（高危仅预览不落库）</option>
+            <option value="strict">strict（高危强制人工审批）</option>
+          </select>
+        </div>
+        <button class="btn" onclick="startEvalJob()">运行评测任务</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 轨迹回放侧边抽屉 -->
+<div id="drawerMask" class="drawer-mask" onclick="if(event.target===this) closeDrawer()">
+  <div class="drawer">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+      <h2 id="drawerTitle" style="margin:0; font-size:17px;">轨迹回放</h2>
+      <button class="btn secondary sm" onclick="closeDrawer()">关闭</button>
+    </div>
+    <div id="drawerMeta" class="card"></div>
+    <div id="drawerSteps"></div>
+  </div>
+</div>
+
+<script>
+let exploreRuns = [];
+let currentRunDetail = null;
+let jobPollTimer = null;
+
+function applyTheme(theme) {
+  const t = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', t);
+  const icon = document.getElementById('themeIcon');
+  const label = document.getElementById('themeLabel');
+  if (icon) icon.textContent = t === 'light' ? '☀️' : '🌙';
+  if (label) label.textContent = t === 'light' ? '浅色' : '深色';
+  const btn = document.getElementById('themeToggle');
+  if (btn) btn.setAttribute('aria-pressed', String(t === 'light'));
+}
+
+function toggleTheme() {
+  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+  applyTheme(next);
+  try { localStorage.setItem('sw-theme', next); } catch (e) { /* 隐私模式下忽略 */ }
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  btn.classList.add('active');
+  document.getElementById('runSelectorBar').style.display = (name === 'skills' || name === 'evolution') ? 'flex' : 'none';
+  if (name === 'skills' || name === 'evolution') { loadExploreRunsList(); }
+  if (name === 'eval') { loadTasksAndEvals(); }
+  if (name === 'control') { loadExploreRunsList(); loadAvailableModels(); loadTargetState(); pollJobStatus(); }
+}
+
+function onEvalBenchmarkChange() {
+  const isWs = document.getElementById('evalBenchmarkType').value === 'eval_webshop';
+  document.getElementById('evalWebshopNum').style.display = isWs ? 'inline-block' : 'none';
+  document.getElementById('evalOutName').value = isWs ? 'eval_webshop_p1k_ours' : 'eval_Exp_4A_2';
+  // 自动定位匹配该靶场的最新技能库
+  const evalKbSel = document.getElementById('evalKbSelect');
+  const match = (exploreRuns || []).find(r => r.kb_prefix && (isWs ? r.site_tag === 'webshop' : r.site_tag !== 'webshop'));
+  if (match) evalKbSel.value = match.kb_prefix;
+}
+
+async function fetchJson(url, opts) {
+  const r = await fetch(url, opts);
+  const data = await r.json();
+  if (!r.ok) throw new Error(Array.isArray(data.detail) ? data.detail.map(e => e.loc.join('.') + ' ' + e.msg).join('\n') : (data.detail || JSON.stringify(data)));
+  return data;
+}
+
+async function loadAvailableModels() {
+  try {
+    const data = await fetchJson('/api/models');
+    // Allow an older Dashboard worker to finish its active job before restarting.
+    // Its model list may still contain the previous SiliconFlow model ID.
+    const models = (data.models || []).map(m =>
+      m.provider === 'siliconflow' && m.id === 'Qwen/Qwen3-8B'
+        ? { ...m, id: 'Qwen/Qwen3.5-9B', label: '硅基流动 · Qwen3.5-9B（9B / 文本评测 / 非思考）' }
+        : m
+    );
+    const defModel = data.default_model || (models[0] ? models[0].id : '');
+    for (const selId of ['expLmSelect', 'evalLmSelect']) {
+      const sel = document.getElementById(selId);
+      if (!sel) continue;
+      const prev = sel.value;
+      sel.innerHTML = models
+        .map(m => `<option value="${esc(m.id)}">模型: ${esc(m.label)}</option>`)
+        .join('');
+      if (prev && models.some(m => m.id === prev)) {
+        sel.value = prev;
+      } else if (defModel && models.some(m => m.id === defModel)) {
+        sel.value = defModel;
+      }
+    }
+  } catch (e) {
+    console.error('loadAvailableModels failed:', e);
+  }
+}
+
+async function refreshAll() {
+  await Promise.all([loadExploreRunsList(), loadAvailableModels(), loadTasksAndEvals(), loadTargetState(), pollJobStatus()]);
+}
+
+async function loadExploreRunsList(preferRunName = null) {
+  const data = await fetchJson('/api/explore-runs');
+  exploreRuns = data.runs || [];
+  const sel = document.getElementById('runSelect');
+  const prev = sel.value;
+  sel.innerHTML = exploreRuns.map(r =>
+    `<option value="${esc(r.name)}">${esc(r.name)} (${r.verified_skills}/${r.total_skills} skills, ${r.iterations} iters)</option>`
+  ).join('');
+  if (preferRunName && exploreRuns.some(r => r.name === preferRunName)) {
+    sel.value = preferRunName;
+  } else if (prev && exploreRuns.some(r => r.name === prev)) {
+    sel.value = prev;
+  }
+
+  const healedKbs = data.healed_kbs || [];
+  const evalKbSel = document.getElementById('evalKbSelect');
+  const prevKb = evalKbSel.value;
+  const kbOptions = [
+    ...exploreRuns.filter(r => r.kb_prefix).map(r => {
+      const tag = r.site_tag === 'webshop' ? '[WebShop]' : '[OpsAdmin]';
+      return {
+        kb_prefix: r.kb_prefix,
+        label: `${tag} ${r.name} (${r.verified_skills}/${r.total_skills} verified)`,
+      };
+    }),
+    ...healedKbs.map(h => ({
+      kb_prefix: h.kb_prefix,
+      label: `[Healed] ${h.name} (${h.total_skills} skills)`,
+    })),
+  ];
+  evalKbSel.innerHTML = `<option value="">（无技能库 · Exp 0）</option>` + kbOptions
+    .map(k => `<option value="${esc(k.kb_prefix)}">${esc(k.label)}</option>`)
+    .join('');
+  if (prevKb && kbOptions.some(k => k.kb_prefix === prevKb)) evalKbSel.value = prevKb;
+
+  const expKbSel = document.getElementById('expKbSelect');
+  if (expKbSel) {
+    const prevExpKb = expKbSel.value;
+    expKbSel.innerHTML = `<option value="">冷启动: 从零探索（空技能库）</option>` + kbOptions
+      .map(k => `<option value="${esc(k.kb_prefix)}">热启动继承: ${esc(k.label)}</option>`)
+      .join('');
+    if (prevExpKb && kbOptions.some(k => k.kb_prefix === prevExpKb)) expKbSel.value = prevExpKb;
+  }
+
+  if (exploreRuns.length > 0) await loadSelectedRun();
+}
+
+async function loadSelectedRun() {
+  const name = document.getElementById('runSelect').value;
+  if (!name) return;
+  const d = await fetchJson('/api/explore-runs/' + encodeURIComponent(name));
+  currentRunDetail = d;
+  const p = d.params || {};
+  const fdiff = d.feature_diff || [];
+  const enabledBadges = fdiff.filter(f => f.enabled).map(f => `
+    <span class="tip-wrap">
+      <span class="badge ${esc(f.color)}">${esc(f.badge)}</span>
+      <span class="tip-box">
+        <div class="tip-title">${esc(f.badge)} · ${esc(f.title)}</div>
+        <div>${esc(f.summary)}</div>
+        <div class="tip-solve">解决痛点：${esc(f.solves)}</div>
+        <div class="tip-ref">代码：${esc(f.code_ref)}</div>
+      </span>
+    </span>
+  `).join('') || `
+    <span class="tip-wrap">
+      <span class="badge b-amber">原版 Baseline</span>
+      <span class="tip-box">
+        <div class="tip-title">原版 SkillWeaver Baseline</div>
+        <div>未开启任何改进模块，用于作为消融实验对照组。</div>
+      </span>
+    </span>
+  `;
+  const warmBadge = p.warm_start_kb_prefix
+    ? ` <span class="badge b-purple" title="${esc(p.warm_start_kb_prefix)}">热启动继承</span>`
+    : '';
+  document.getElementById('runFlags').innerHTML = `模型: <b>${esc(p.agent_lm_name || '-')}</b> · ${enabledBadges}${warmBadge}`;
+
+  // Version Feature Diff Table
+  document.getElementById('featureDiffBody').innerHTML = fdiff.map(f => `
+    <tr>
+      <td><span class="badge ${f.enabled ? esc(f.color) : 'b-muted'}">${esc(f.badge)}</span> <b>${esc(f.title)}</b></td>
+      <td><span class="badge ${f.enabled ? 'b-green' : 'b-muted'}">${f.enabled ? '已开启' : '未开启'}</span></td>
+      <td>
+        <div>${esc(f.summary)}</div>
+        <div class="muted" style="color:${f.enabled ? 'var(--b-green-fg)' : 'var(--muted)'}; margin-top:3px;">针对痛点：${esc(f.solves)}</div>
+      </td>
+      <td><b>${esc(f.evidence)}</b></td>
+      <td class="muted"><code>${esc(f.code_ref)}</code></td>
+    </tr>
+  `).join('');
+
+  // KPIs
+  const s = d.summary;
+  const gateSub = (s.replay_gate_promoted || s.replay_gate_rejected || s.rollback_count)
+    ? `Gate 晋升 ${s.replay_gate_promoted||0} / 拦截 ${s.replay_gate_rejected||0} / 回滚 ${s.rollback_count||0}`
+    : `已验证 / 总技能数`;
+  document.getElementById('kpiGrid').innerHTML = `
+    <div class="kpi"><div class="label">探索有效率</div><div class="val">${(s.explore_rate*100).toFixed(1)}%</div><div class="sub">${s.explore_ok} / ${s.explore_total} 探索成功</div></div>
+    <div class="kpi"><div class="label">技能库三态覆盖</div><div class="val">${s.verified_skills} / ${s.total_skills}</div><div class="sub">${gateSub}</div></div>
+    <div class="kpi"><div class="label">测试通过</div><div class="val">${s.test_ok} / ${s.test_total}</div><div class="sub">技能回归演练</div></div>
+    <div class="kpi"><div class="label">总执行步数</div><div class="val">${s.total_steps}</div><div class="sub">所有轮次累计</div></div>
+    <div class="kpi"><div class="label">总 Token 消耗</div><div class="val">${s.total_tokens.toLocaleString()}</div><div class="sub">输入+输出合计</div></div>
+    <div class="kpi"><div class="label">LoopGuard 护栏</div><div class="val">${s.loop_guard_warn} / ${s.loop_guard_abort}</div><div class="sub">软警告 / 硬熔断</div></div>
+  `;
+
+  const utility = d.utility || {};
+  const applied = (utility.pruning_batches || []).filter(batch => batch.status === 'applied');
+  document.getElementById('utilityStatus').textContent = utility.error
+    ? '效用数据读取失败 ' + utility.error
+    : `效用评估 · OUT ${s.out_skills || 0} 个 · 生效淘汰批次 ${applied.length} · ΔSteps / ΔTokens 为技能方案减 B₀，负值表示节省。` +
+      ((utility.dominance_errors || []).length ? ' 支配比较暂不可用 ' + utility.dominance_errors.join('；') : '');
+  // Skills table
+  document.getElementById('kbPrefixLabel').textContent = d.kb_prefix || '';
+  const stateBadge = st => st === 'Verified' ? 'b-green' : (st === 'Deprecated' ? 'b-red' : 'b-amber');
+  const skBody = document.getElementById('skillsTableBody');
+  skBody.innerHTML = d.skills.length ? d.skills.map((sk, idx) => {
+    const verInfo = (sk.version_count && sk.version_count > 0)
+      ? `v${sk.version} · 共 ${sk.version_count} 版${sk.deprecated_count ? ` (${sk.deprecated_count} 废弃)` : ''}`
+      : `v${sk.version} · ${sk.test_count} 次通过`;
+    return `
+    <tr>
+      <td><b>${esc(sk.name)}</b></td>
+      <td>${sk.is_out ? '<span class="badge b-red">OUT</span>' : `<span class="badge ${stateBadge(sk.status)}">${esc(sk.status)}</span>`}
+        ${sk.out_reason ? `<div class="muted">${esc(outReasonText(sk.out_reason))}</div>` : ''}</td>
+      <td>${verInfo}</td>
+      <td><code>${esc(sk.args.join(', ') || '无业务参数')}</code></td>
+      <td>${esc(sk.doc_summary)}</td>
+      <td style="min-width:210px;font-size:12px;">${renderUtilityProfile(sk.utility)}</td>
+      <td><button class="btn secondary sm" onclick="showSkillCode(${idx})">源码 / 版本</button>
+        ${sk.can_restore ? `<button class="btn sm" style="margin-top:6px;" onclick="restoreOutSkill(${idx}, this)">${sk.restore_count > 1 ? '恢复批次（' + sk.restore_count + '）' : '恢复'}</button>` : ''}
+      </td>
+    </tr>
+  `;}).join('') : '<tr><td colspan="7" class="muted">当前批次尚未沉淀出技能</td></tr>';
+
+  // Site map
+  const sm = d.site_map;
+  document.getElementById('siteMapBox').innerHTML = sm && sm.pages ? sm.pages.map(pg => `
+    <div style="margin-bottom:8px;">
+      <span class="badge b-blue">${esc(pg.pattern)}</span>
+      <span class="muted">${esc(pg.title)}</span>
+      <div class="muted" style="margin-left:8px;">表单: ${pg.forms.length ? pg.forms.map(f => `[${f.method} ${f.action}: ${(f.buttons||[]).join('/')}]`).join(' · ') : '无表单'}</div>
+    </div>
+  `).join('') : '<span class="muted">本批次未开启 SiteProbe（无站点能力图谱）</span>';
+
+  // Negative ledger
+  const nl = d.negative_ledger || [];
+  document.getElementById('negLedgerBox').innerHTML = nl.length ? nl.map(e => {
+    const st = e.status || (e.category === 'unsupported_feature' ? 'blocked' : 'cooldown');
+    const stCls = st === 'resolved' ? 'b-green' : (st === 'blocked' ? 'b-red' : 'b-amber');
+    const stLabel = st === 'resolved' ? '已重试解决' : (st === 'blocked' ? '已封禁' : `冷却至 iter_${e.cooldown_until ?? '?'}`);
+    return `
+      <div style="margin-bottom:8px;">
+        <span class="badge b-red">iter_${e.iteration} · ${esc(e.category)}</span>
+        <span class="badge ${stCls}">${esc(stLabel)}${e.attempts ? ` · 第${e.attempts}次` : ''}</span>
+        <div><b>${esc(e.task)}</b></div>
+        <div class="muted">${esc(e.reason)}</div>
+      </div>
+    `;
+  }).join('') : '<span class="muted">暂无负向台账记录</span>';
+
+  // Iterations timeline
+  const badgeForOutcome = o => ({
+    success: 'b-green', fast_pass: 'b-green', failed: 'b-red', error: 'b-red'
+  }[o] || 'b-amber');
+  document.getElementById('itersTableBody').innerHTML = d.iterations.map(it => {
+    const diffs = [
+      ...it.added_skills.map(n => `<span class="badge b-green">+ ${esc(n)}</span>`),
+      ...it.updated_skills.map(n => `<span class="badge b-blue">~ ${esc(n)}</span>`),
+    ].join('') || '<span class="muted">-</span>';
+    const guardHtml = (it.loop_guard || []).map(g => `<span class="badge ${g==='abort'?'b-red':'b-amber'}">${g}</span>`).join('');
+    const astHtml = it.ast_retries ? `<span class="badge b-green" title="AST / 静态门控在合成期拦截并促成模型自修复">AST 修复×${it.ast_retries}</span>` : '';
+    const rgHtml = (it.replay_gate || []).map(r => r.passed
+      ? `<span class="badge b-green">Gate ✅ ${esc(r.skill_name||'')} v${r.version||''}</span>`
+      : `<span class="badge b-red" title="${esc(r.reason||r.error||'')}">Gate ❌ ${esc(r.skill_name||'')} v${r.version||''}</span>`
+    ).join('');
+    const retHtml = (it.retrieved_skills || []).length ? `<div class="muted">召回: ${esc(it.retrieved_skills.join(', '))}</div>` : '';
+    return `<tr>
+      <td><b>${esc(it.iter)}</b></td>
+      <td><span class="badge ${it.type==='test'?'b-purple':'b-blue'}">${esc(it.type)}</span></td>
+      <td style="max-width:340px;">${esc(it.task)}${it.error_tail?`<div style="color:var(--error-text);font-size:11px;margin-top:4px;">${esc(it.error_tail)}</div>`:''}</td>
+      <td>${it.steps}</td>
+      <td>${it.tokens.toLocaleString()}</td>
+      <td><span class="badge ${badgeForOutcome(it.outcome)}">${esc(it.outcome)}</span></td>
+      <td>${guardHtml}${astHtml}${rgHtml}${(!guardHtml && !astHtml && !rgHtml) ? '<span class="muted">-</span>' : ''}${retHtml}</td>
+      <td>${diffs}</td>
+      <td><button class="btn secondary sm" onclick="openTrace('${esc(it.trace_rel_dir)}')">回放</button></td>
+    </tr>`;
+  }).join('');
+}
+
+function outReasonText(reason) {
+  if (reason === 'toxic') return '收益下降或异常过高';
+  if (reason === 'zombie') return '长期暴露但从未调用';
+  if (reason === 'dependency_deprecated') return '依赖技能已淘汰';
+  if (reason.startsWith('dominated_by:')) return '被 ' + reason.slice(13) + ' 支配';
+  return reason;
+}
+
+function utilityMetric(value, digits=2) {
+  return value == null ? '—' : Number(value).toFixed(digits);
+}
+
+function renderUtilityProfile(profile) {
+  if (!profile) return '<span class="muted">暂无训练遥测</span>';
+  return `<div>U ${utilityMetric(profile.utility)} · ΔReward ${utilityMetric(profile.delta_reward)}</div>
+    <div>Health ${profile.calls ? utilityMetric(profile.health) : '—'} · 异常 ${profile.calls ? utilityMetric(profile.exception_rate * 100) + '%' : '—'} · 空返 ${profile.calls ? utilityMetric(profile.empty_rate * 100) + '%' : '—'}</div>
+    <div>ΔSteps ${utilityMetric(profile.delta_steps)} · ΔTokens ${utilityMetric(profile.delta_tokens, 0)}</div>
+    <div class="muted">采用 ${profile.calls}/${profile.exposures} · 配对任务 ${profile.paired_tasks}</div>`;
+}
+
+async function restoreOutSkill(idx, button) {
+  const skill = currentRunDetail.skills[idx];
+  if (!skill || !skill.can_restore) return;
+  button.disabled = true;
+  button.textContent = '恢复中…';
+  try {
+    const result = await fetchJson('/api/explore-runs/' + encodeURIComponent(currentRunDetail.name) + '/restore', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({skill_name:skill.name})
+    });
+    await loadSelectedRun();
+    const notice = document.createElement('div');
+    notice.className = 'muted';
+    notice.textContent = result.already_active ? '技能已处于可用状态。' : '已恢复 ' + result.restored_skills.join('、');
+    document.getElementById('utilityStatus').appendChild(notice);
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = '恢复';
+    alert(error.message);
+  }
+}
+
+function showSkillCode(idx, focusVersion) {
+  const sk = currentRunDetail.skills[idx];
+  if (!sk) return;
+  const versions = sk.versions || [];
+  let displaySource = sk.source;
+  let displayVer = sk.version;
+  let displayState = sk.status;
+  if (focusVersion != null && versions.length) {
+    const found = versions.find(v => v.version === focusVersion);
+    if (found) {
+      displaySource = found.source;
+      displayVer = found.version;
+      displayState = found.state;
+    }
+  }
+  document.getElementById('skillCodeTitle').textContent = `${sk.signature} (${displayState}, v${displayVer})`;
+  const evText = (sk.events || []).map(e => `${e.type}@${e.reference}`).join(' -> ');
+  document.getElementById('skillEvents').textContent = evText ? ('旧版演化事件: ' + evText) : '';
+
+  const vBox = document.getElementById('skillVersionsBox');
+  if (versions.length) {
+    const stCls = st => st === 'Verified' ? 'b-green' : (st === 'Deprecated' ? 'b-red' : 'b-amber');
+    const rows = versions.slice().reverse().map(v => {
+      const rep = v.gate_report || {};
+      const gateTag = v.gate_passed
+        ? '<span class="badge b-green">ReplayGate PASS</span>'
+        : (rep.reason ? '<span class="badge b-red">ReplayGate REJECT</span>' : '<span class="badge b-muted">未门控</span>');
+      const reasonText = v.note || v.reason || rep.reason || (v.reference ? `来源: ${v.reference}` : '-');
+      const canRollback = v.gate_passed && v.state !== 'Verified' && !sk.is_out;
+      const canRestore = sk.can_restore && v.version === sk.restore_version;
+      return `<tr>
+        <td><b>v${v.version}</b></td>
+        <td><span class="badge ${stCls(v.state)}">${esc(v.state)}</span></td>
+        <td>${gateTag}</td>
+        <td style="max-width:380px;" class="muted">${esc(reasonText)}</td>
+        <td>
+          <button class="btn secondary sm" onclick="showSkillCode(${idx}, ${v.version})">查看源码</button>
+          ${canRestore ? `<button class="btn sm" onclick="restoreOutSkill(${idx}, this)">${sk.restore_count > 1 ? '恢复批次（' + sk.restore_count + '）' : '恢复'}</button>` : ''}
+          ${canRollback ? `<button class="btn danger sm" style="margin-left:4px;" onclick="rollbackSkill('${esc(sk.name)}', ${v.version})">回滚到此版本</button>` : ''}
+        </td>
+      </tr>`;
+    }).join('');
+    const histHtml = (sk.history || []).length
+      ? `<div class="muted" style="margin-top:8px;"><b>生命周期审计日志：</b>` +
+        sk.history.map(h => `<span class="badge ${h.event==='promoted'?'b-green':(h.event==='rollback'?'b-purple':(h.event==='rejected'?'b-red':'b-blue'))}">${esc(h.event)} v${h.version}${h.reason?` (${esc(h.reason)})`:''}</span>`).join(' → ') +
+        `</div>`
+      : '';
+    vBox.innerHTML = `
+      <div class="muted" style="margin-bottom:6px;"><b>三态版本库（Draft / Verified / Deprecated）与回放门控记录</b></div>
+      <table style="font-size:12px;">
+        <thead><tr><th>版本</th><th>三态</th><th>门控状态</th><th>原因 / 来源</th><th>操作</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      ${histHtml}
+    `;
+  } else {
+    vBox.innerHTML = '';
+  }
+
+  document.getElementById('skillCodePre').textContent = displaySource;
+  document.getElementById('skillCodeCard').style.display = 'block';
+  document.getElementById('skillCodeCard').scrollIntoView({ behavior: 'smooth' });
+}
+
+async function rollbackSkill(skillName, targetVersion) {
+  if (!currentRunDetail) return;
+  if (!confirm(`确定将技能 ${skillName} 一键回滚到 v${targetVersion} 吗？\n当前生效版本将自动标记为 Deprecated，并同步更新最新 kb_post_code.py。`)) return;
+  try {
+    await fetchJson('/api/explore-runs/' + encodeURIComponent(currentRunDetail.name) + '/rollback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ skill_name: skillName, target_version: targetVersion, reason: 'dashboard_one_click_rollback' })
+    });
+    await loadSelectedRun();
+    const newIdx = (currentRunDetail.skills || []).findIndex(s => s.name === skillName);
+    if (newIdx >= 0) showSkillCode(newIdx);
+  } catch (e) {
+    alert('回滚失败：' + e.message);
+  }
+}
+
+async function loadTasksAndEvals() {
+  const [tData, eData] = await Promise.all([fetchJson('/api/tasks'), fetchJson('/api/eval-runs')]);
+  const tasks = tData.tasks || [];
+  const evals = eData.evals || [];
+
+  const maxTok = Math.max(1, ...evals.map(e => e.avg_tokens || 0));
+  const exp0 = evals.find(e => e.name === 'eval_exp0');
+  const exp0Tok = exp0 && exp0.avg_tokens > 0 ? exp0.avg_tokens : null;
+  document.getElementById('evalSummaryBody').innerHTML = evals.length ? evals.map(e => {
+    const isWs = e.benchmark === 'webshop';
+    const uiBadge = isWs
+      ? '<span class="badge b-purple">WebShop</span>'
+      : `<span class="badge ${e.ui_version==='v2'?'b-purple':'b-blue'}">UI ${esc(e.ui_version||'v1')}</span>`;
+    const healBadge = e.enable_self_heal
+      ? '<span class="badge b-green">自愈+AST热修</span>'
+      : (e.allow_recovery ? '<span class="badge b-amber">仅单步救场</span>' : '<span class="badge b-muted">无自愈</span>');
+    const fpBadge = e.enable_fast_path
+      ? `<span class="badge b-blue">⚡Fast ${(e.fast_path_hit_rate*100).toFixed(0)}%</span>`
+      : '';
+    const kvBadge = e.cache_hit_rate > 0
+      ? `<span class="badge b-green" title="命中缓存 ${e.total_cached_tokens||0} tokens">KV ${(e.cache_hit_rate*100).toFixed(0)}%</span>`
+      : '';
+    const srHtml = isWs && e.avg_reward != null
+      ? `<span class="badge ${e.avg_reward>=0.8?'b-green':'b-amber'}">Score ${(e.avg_reward*100).toFixed(1)}</span><div class="muted">Full SR ${(e.success_rate*100).toFixed(1)}%</div>`
+      : `<span class="badge ${e.success_rate>=0.99?'b-green':'b-amber'}">${(e.success_rate*100).toFixed(1)}%</span>`;
+    const deltaTok = (!isWs && exp0Tok && e.name !== 'eval_exp0')
+      ? `<div class="muted" style="color:${e.avg_tokens <= exp0Tok ? 'var(--b-green-fg)' : 'var(--b-red-fg)'};">${(((e.avg_tokens - exp0Tok) / exp0Tok) * 100).toFixed(1)}% vs Exp0</div>`
+      : '';
+    const rhInfo = (e.total_recoveries || e.total_hotfixes)
+      ? `<span class="badge b-purple">救场 ${e.total_recoveries||0}</span><span class="badge b-green">热修 ${e.total_hotfixes||0}</span>`
+      : '<span class="muted">-</span>';
+    return `
+    <tr>
+      <td><b>${esc(e.name)}</b><div class="muted">${esc(e.lm_name)}</div></td>
+      <td class="muted">${esc(e.kb_prefix || '无（零样本）')}</td>
+      <td>${uiBadge}${healBadge}${fpBadge}${kvBadge}</td>
+      <td>${srHtml}</td>
+      <td><b>${e.avg_steps}</b> 步</td>
+      <td>${e.avg_time_s}s</td>
+      <td>
+        <div class="bar-wrap"><div class="bar-fill" style="width:${Math.round((e.avg_tokens/maxTok)*100)}%"></div></div>
+        ${Math.round(e.avg_tokens).toLocaleString()}
+        ${deltaTok}
+      </td>
+      <td>${rhInfo}</td>
+    </tr>
+  `;}).join('') : '<tr><td colspan="8" class="muted">暂无 logs/eval_* 评测结果</td></tr>';
+
+  // Self-Healing Hotfix Log across all eval runs
+  const allHotfixes = [];
+  evals.forEach(e => {
+    (e.hotfix_events || []).forEach(h => allHotfixes.push({ run: e.name, ...h }));
+  });
+  const hfCard = document.getElementById('hotfixLogCard');
+  if (allHotfixes.length) {
+    hfCard.style.display = 'block';
+    document.getElementById('hotfixLogBody').innerHTML = allHotfixes.map(h => `
+      <tr>
+        <td><b>${esc(h.run)}</b></td>
+        <td><code>${esc(h.task_id || '-')}</code> (Step ${h.step})</td>
+        <td><b>${esc(h.skill_name)}</b> ${h.applied ? `<span class="badge b-green">v${h.old_version} → v${h.new_version}</span>` : ''}</td>
+        <td style="font-size:12px;">
+          <div class="muted">旧: <code>${esc(h.old_line || '-')}</code></div>
+          <div style="color:var(--b-green-fg);">新: <code>${esc(h.new_locator || '-')}</code></div>
+        </td>
+        <td><span class="badge ${h.applied ? 'b-green' : 'b-amber'}">${h.applied ? 'AST 热修已晋升' : '已拦截跳过'}</span><div class="muted">${esc(h.reason || '')}</div></td>
+      </tr>
+    `).join('');
+  } else {
+    hfCard.style.display = 'none';
+  }
+
+  const opsEvals = evals.filter(e => e.benchmark !== 'webshop');
+  document.getElementById('taskMatrixHead').innerHTML = `<tr><th>ID</th><th>任务描述</th><th>SQLite Hard Verifier 断言</th>` +
+    opsEvals.map(e => `<th>${esc(e.name)}</th>`).join('') + `</tr>`;
+
+  document.getElementById('taskMatrixBody').innerHTML = tasks.map(t => {
+    const v = t.verify ? `${t.verify.table}[${t.verify.key}=${t.verify.value}] -> ${JSON.stringify(t.verify.expect)}` : '最终回答包含 "3"';
+    const cells = opsEvals.map(e => {
+      const d = (e.details || []).find(x => x.id === t.id);
+      if (!d) return '<td class="muted">-</td>';
+      const cls = d.success ? 'b-green' : 'b-red';
+      const click = d.trace_rel_dir ? `onclick="openTrace('${esc(d.trace_rel_dir)}')" style="cursor:pointer;"` : '';
+      const micro = [
+        d.recovery_count ? `<span class="badge b-purple">救场×${d.recovery_count}</span>` : '',
+        d.hotfix_count ? `<span class="badge b-green">🩹热修×${d.hotfix_count}</span>` : '',
+      ].join('');
+      return `<td ${click}><span class="badge ${cls}">${d.success?'PASS':'FAIL'}</span>${micro}<div class="muted">${d.steps}步 · ${d.time_s}s · ${(d.tokens||0).toLocaleString()} tok</div></td>`;
+    }).join('');
+    return `<tr><td><b>${esc(t.id)}</b></td><td style="max-width:340px;">${esc(t.task)}</td><td class="muted"><code>${esc(v)}</code></td>${cells}</tr>`;
+  }).join('');
+}
+
+async function openTrace(relDir) {
+  const mask = document.getElementById('drawerMask');
+  mask.classList.add('open');
+  document.getElementById('drawerTitle').textContent = '轨迹回放: ' + relDir;
+  document.getElementById('drawerSteps').innerHTML = '<div class="muted">加载中...</div>';
+  const tr = await fetchJson('/api/trajectory?rel_dir=' + encodeURIComponent(relDir));
+  const taskDesc = tr.task.task || `${tr.task.function_name}(${JSON.stringify(tr.task.function_args||{})})`;
+  let rtHtml = '';
+  const rt = tr.retrieval_trace;
+  if (rt && Array.isArray(rt.candidates) && rt.candidates.length) {
+    rtHtml = `
+      <div style="margin-top:10px;">
+        <div class="muted" style="margin-bottom:4px;"><b>Hybrid RAG 路由打分明细</b>（模式: <code>${esc(rt.mode)}</code> · 耗时: <b>${rt.latency_ms}ms</b> · 阈值拦截: ${rt.gate_triggered ? '是' : '否'}）</div>
+        <table style="font-size:12px;">
+          <thead><tr><th>候选技能</th><th>BM25</th><th>Dense</th><th>RRF</th><th>Rerank 概率</th><th>结果</th></tr></thead>
+          <tbody>${rt.candidates.slice(0, 6).map(c => `
+            <tr>
+              <td><code>${esc(c.name)}</code></td>
+              <td>${c.bm25_score}</td>
+              <td>${c.dense_score}</td>
+              <td>${c.rrf_score}</td>
+              <td>${c.rerank_prob != null ? c.rerank_prob : '-'}</td>
+              <td>${c.selected ? '<span class="badge b-green">命中</span>' : `<span class="badge b-muted">${esc(c.rejected_reason || '未选')}</span>`}</td>
+            </tr>
+          `).join('')}</tbody>
+        </table>
+      </div>
+    `;
+  }
+  document.getElementById('drawerMeta').innerHTML = `
+    <div><b>任务：</b>${esc(taskDesc)}</div>
+    <div class="muted" style="margin-top:6px;"><b>检索模式：</b><code>${esc(tr.retrieval_mode || 'llm')}</code> · <b>召回技能：</b>${esc((tr.retrieved_skills||[]).join(', ') || '无')}</div>
+    ${rtHtml}
+    ${tr.success_check ? `<div class="muted" style="margin-top:6px;"><b>LLM 裁判：</b>${tr.success_check.success?'✅ True':'❌ False'} — ${esc(tr.success_check.step_by_step_reasoning)}</div>` : ''}
+  `;
+  document.getElementById('drawerSteps').innerHTML = tr.steps.map(st => `
+    <div class="step-card">
+      <div style="display:flex; justify-content:space-between;">
+        <b>Step ${st.step}</b>
+        <span class="muted">${esc(st.url_before)} → ${esc(st.url_after)}</span>
+      </div>
+      <div style="margin-top:6px; font-size:13px;">${esc(st.reasoning)}</div>
+      ${st.python_code ? `<pre class="code">${esc(st.python_code)}</pre>` : ''}
+      ${st.terminate_with_result ? `<div style="margin-top:8px;"><span class="badge b-green">Terminate</span> ${esc(st.terminate_with_result)}</div>` : ''}
+      ${st.exception ? `<div style="margin-top:8px; color:var(--error-text); font-size:12px;">❌ ${esc(st.exception.type)}: ${esc((st.exception.args||[])[0]||'')}</div>` : ''}
+      ${st.recovery_count ? `<div style="margin-top:6px;"><span class="badge b-purple">触发 Locator Recovery × ${st.recovery_count}</span></div>` : ''}
+      ${(st.hotfix_events || []).map(h => `<div style="margin-top:6px;"><span class="badge ${h.applied?'b-green':'b-amber'}">${h.applied ? `🩹 AST 热修 ${esc(h.skill_name)} v${h.old_version}→v${h.new_version}` : `⚠️ 热修跳过 ${esc(h.skill_name)}`}</span> <code class="muted">${esc(h.new_locator||h.reason||'')}</code></div>`).join('')}
+      ${st.loop_guard_abort ? `<div style="margin-top:6px;"><span class="badge b-red">🛑 ${esc(st.loop_guard_abort)}</span></div>` : ''}
+      ${st.screenshot_after ? `<img class="step-img" loading="lazy" src="/api/image?path=${encodeURIComponent(st.screenshot_after)}" />` : ''}
+    </div>
+  `).join('');
+}
+
+function closeDrawer() { document.getElementById('drawerMask').classList.remove('open'); }
+
+async function loadTargetState() {
+  const box = document.getElementById('targetStatusBox');
+  try {
+    const st = await fetchJson('/api/target/state');
+    if (!st.online) {
+      box.innerHTML = `<span class="badge b-red">离线</span> 未检测到靶场（请运行 <code>.venv/bin/uvicorn mock_ops_admin.app:app --port 8000</code>）`;
+      return;
+    }
+    box.innerHTML = `
+      <div><span class="badge b-green">在线</span> <span class="badge b-blue">UI ${esc(st.ui_version || 'v1')}</span> ${esc(st.base_url)}</div>
+      <div style="margin-top:8px;">Orders: <b>${(st.orders||[]).length}</b> · Products: <b>${(st.products||[]).length}</b> · Tickets: <b>${(st.tickets||[]).length}</b></div>
+    `;
+  } catch (e) { box.textContent = e.message; }
+}
+
+async function resetTargetDB() {
+  await fetchJson('/api/target/reset', { method: 'POST' });
+  await loadTargetState();
+}
+
+async function setUiVersion(v) {
+  await fetchJson('/api/target/ui-version?version=' + v, { method: 'POST' });
+  await loadTargetState();
+}
+
+async function pollJobStatus() {
+  const st = await fetchJson('/api/jobs/status');
+  const badge = st.running ? '<span class="badge b-amber">运行中</span>' : (st.returncode === 0 ? '<span class="badge b-green">已完成</span>' : (st.returncode != null ? '<span class="badge b-red">退出码 ' + st.returncode + '</span>' : '<span class="badge b-blue">空闲</span>'));
+  document.getElementById('jobStatusBox').innerHTML = `${badge} <span class="muted">${esc(st.command || '等待下发任务')}</span>`;
+  if (st.log_tail) {
+    const pre = document.getElementById('jobLogPre');
+    pre.textContent = st.log_tail;
+    pre.scrollTop = pre.scrollHeight;
+  }
+  if (st.running && !jobPollTimer) {
+    jobPollTimer = setInterval(pollJobStatus, 3000);
+  } else if (!st.running && jobPollTimer) {
+    clearInterval(jobPollTimer);
+    jobPollTimer = null;
+    // 若刚跑完一轮探索任务，自动把 Tab 1/2 顶部的实验下拉框切到新产出的探索目录
+    const finishedExpName = (st.job_type === 'explore') ? (document.getElementById('expOutName')?.value?.trim() || null) : null;
+    loadExploreRunsList(finishedExpName);
+    loadTasksAndEvals();
+  }
+}
+
+function syncUtilityOptions() {
+  const ready = document.getElementById('chkWebshopCurriculum').checked &&
+    !document.getElementById('chkWebshopCurriculum').disabled &&
+    document.getElementById('chkReplayGate').checked;
+  const toggle = document.getElementById('chkUtility');
+  toggle.disabled = !ready;
+  document.getElementById('utilityOptions').disabled = !ready || !toggle.checked;
+  document.getElementById('utilityHint').textContent = ready && toggle.checked
+    ? `每 ${document.getElementById('utilityEvery').value} 轮最多增加 ${Number(document.getElementById('utilitySize').value)*2} 次任务运行。`
+    : (ready ? '效用体检已关闭。' : '启用 WebShop Train 课程和 ReplayGate 后可使用。');
+}
+
+function readUtilityConfig() {
+  const number = id => Number(document.getElementById(id).value);
+  return {
+    reward_weight:number('utilityRewardWeight'), health_weight:number('utilityHealthWeight'),
+    steps_weight:number('utilityStepsWeight'), tokens_weight:number('utilityTokensWeight'),
+    step_scale:number('utilityStepScale'), token_scale:number('utilityTokenScale'),
+    empty_penalty:number('utilityEmptyPenalty'), dominance_similarity:number('utilitySimilarity'),
+    minimum_calls:number('utilityMinCalls'),
+    enable_toxic:document.getElementById('utilityToxic').checked,
+    enable_zombie:document.getElementById('utilityZombie').checked,
+    enable_dominance:document.getElementById('utilityDominance').checked
+  };
+}
+
+function onWebshopCurriculumToggle() {
+  const chk = document.getElementById('chkWebshopCurriculum');
+  const seedWrap = document.getElementById('curriculumSeedWrap');
+  if (seedWrap) {
+    seedWrap.style.display = (chk && chk.checked && !chk.disabled) ? 'inline-flex' : 'none';
+  }
+  syncUtilityOptions();
+}
+
+function onExploreTargetChange() {
+  const isWs = document.getElementById('expTargetSite').value.includes(':8003');
+  document.getElementById('expOutName').value = isWs ? 'explore_webshop_atomic_v1' : 'explore_mock_ops_v5';
+  document.getElementById('expIters').value = isWs ? '10' : '8';
+  const chkCurr = document.getElementById('chkWebshopCurriculum');
+  if (chkCurr) {
+    chkCurr.disabled = !isWs;
+    chkCurr.checked = isWs;
+    onWebshopCurriculumToggle();
+  }
+  const expKbSel = document.getElementById('expKbSelect');
+  if (expKbSel && expKbSel.value) {
+    const label = expKbSel.options[expKbSel.selectedIndex]?.text || '';
+    if ((isWs && label.includes('[OpsAdmin]')) || (!isWs && label.includes('[WebShop]'))) {
+      expKbSel.value = '';
+    }
+  }
+}
+
+async function startExploreJob() {
+  try {
+    const utilityEnabled = !document.getElementById('chkUtility').disabled && document.getElementById('chkUtility').checked;
+    if (utilityEnabled) {
+      for (const input of document.querySelectorAll('#utilityOptions input')) {
+        if (!input.reportValidity()) return;
+      }
+    }
+    await fetchJson('/api/jobs/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        job_type: 'explore',
+        enable_utility: utilityEnabled,
+        utility_check_every: utilityEnabled ? Number(document.getElementById('utilityEvery').value) : 5,
+        utility_validation_size: utilityEnabled ? Number(document.getElementById('utilitySize').value) : 15,
+        utility_config: utilityEnabled ? readUtilityConfig() : {},
+        target_url: document.getElementById('expTargetSite').value,
+        lm_name: (document.getElementById('expLmSelect') && document.getElementById('expLmSelect').value) || null,
+        kb_prefix: (document.getElementById('expKbSelect') && document.getElementById('expKbSelect').value) || null,
+        out_name: document.getElementById('expOutName').value,
+        iterations: parseInt(document.getElementById('expIters').value, 10) || 8,
+        enable_site_probe: document.getElementById('chkProbe').checked,
+        enable_negative_ledger: document.getElementById('chkLedger').checked,
+        enable_explore_grounding: document.getElementById('chkGround').checked,
+        enable_loop_guard: document.getElementById('chkGuard').checked,
+        enable_hybrid_rag: document.getElementById('chkHybrid').checked,
+        enable_ast_quality_gate: document.getElementById('chkAstGate').checked,
+        enable_replay_gate: document.getElementById('chkReplayGate').checked,
+        webshop_train_curriculum: !!(document.getElementById('chkWebshopCurriculum') && document.getElementById('chkWebshopCurriculum').checked),
+        curriculum_seed: parseInt((document.getElementById('expCurriculumSeed') && document.getElementById('expCurriculumSeed').value) || '42', 10) || 42,
+      })
+    });
+    await pollJobStatus();
+  } catch (e) { alert(e.message); }
+}
+
+async function startEvalJob() {
+  try {
+    await fetchJson('/api/jobs/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        job_type: document.getElementById('evalBenchmarkType').value || 'eval',
+        out_name: document.getElementById('evalOutName').value,
+        lm_name: (document.getElementById('evalLmSelect') && document.getElementById('evalLmSelect').value) || null,
+        num_tasks: parseInt(document.getElementById('evalWebshopNum').value, 10) || 20,
+        kb_prefix: document.getElementById('evalKbSelect').value || null,
+        ui_version: document.getElementById('evalUiVersion').value || null,
+        retrieval_mode: document.getElementById('evalRetMode').value,
+        enable_loop_guard: document.getElementById('chkEvalGuard').checked,
+        allow_recovery: document.getElementById('chkEvalRecovery').checked,
+        enable_self_heal: document.getElementById('chkEvalSelfHeal').checked,
+        enable_fast_path: document.getElementById('chkEvalFastPath').checked,
+        safety_policy: document.getElementById('evalSafetyPolicy').value,
+        enable_kv_cache_context: document.getElementById('chkEvalKvCache').checked,
+      })
+    });
+    await pollJobStatus();
+  } catch (e) { alert(e.message); }
+}
+
+async function stopJob() {
+  await fetchJson('/api/jobs/stop', { method: 'POST' });
+  await pollJobStatus();
+}
+
+applyTheme(document.documentElement.getAttribute('data-theme'));
+syncUtilityOptions();
+refreshAll();
+</script>
+</body>
+</html>
