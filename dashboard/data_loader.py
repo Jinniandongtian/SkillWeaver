@@ -691,6 +691,7 @@ def list_eval_runs() -> list[dict[str, Any]]:
                 "dataset_source": summary.get("dataset_source", ""),
                 "kb_prefix": summary.get("kb_prefix"),
                 "lm_name": summary.get("lm_name", ""),
+                "temperature": summary.get("temperature"),
                 "ui_version": summary.get("ui_version", "v1"),
                 "retrieval_mode": summary.get("retrieval_mode", "llm"),
                 "allow_recovery": bool(summary.get("allow_recovery", False)),

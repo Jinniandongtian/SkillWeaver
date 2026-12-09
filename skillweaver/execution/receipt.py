@@ -50,6 +50,10 @@ _LEGACY_FAILURE_STATUSES = frozenset(
         "cancelled",
         "canceled",
         "validation_failed",
+        "not_offered",
+        "options_missing",
+        "out_of_budget",
+        "keyword_mismatch",
     }
 )
 
@@ -65,6 +69,8 @@ _LEGACY_INCOMPLETE_STATUSES = frozenset(
         "clicked_without_done",
         "in_progress",
         "requires_action",
+        "selection_unverified",
+        "purchase_unverified",
     }
 )
 
@@ -83,6 +89,10 @@ _LEGACY_SUCCESS_STATUSES = frozenset(
         "confirmed",
         "order_placed",
         "purchase_completed",
+        "selected",
+        "already_selected",
+        "opened",
+        "match",
     }
 )
 
@@ -202,6 +212,8 @@ def classify_receipt(value: Any) -> tuple[ReceiptOutcome, str]:
         return "failure", reason or "Legacy receipt reported success=False/ok=False"
 
     status_l = str(value.get("status") or "").strip().lower()
+    if status_l in {"selected", "already_selected"} and value.get("pressed") is False:
+        return "incomplete", "Option selection is not verified (pressed=False)"
     if status_l in _LEGACY_FAILURE_STATUSES:
         reason = str(value.get("reason") or value.get("detail") or value.get("message") or "").strip()
         return "failure", reason or f"Legacy failure status={status_l!r}"

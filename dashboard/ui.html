@@ -212,7 +212,7 @@
       <h3>跨实验消融对比汇总（自动扫描 logs/eval_* · 支持 UI v2 Exp 3A/3B/3C 自愈对比）</h3>
       <table>
         <thead>
-          <tr><th>实验组</th><th>挂载技能库</th><th>UI / 自愈模式</th><th>成功率</th><th>平均步数</th><th>平均耗时</th><th>平均 Token</th><th>救场 / AST热修</th></tr>
+          <tr><th>实验组</th><th>挂载技能库</th><th>UI / 自愈模式</th><th>成功率</th><th>平均步数</th><th>平均耗时</th><th>平均 Token</th><th>救场 / AST热修</th><th>操作</th></tr>
         </thead>
         <tbody id="evalSummaryBody"></tbody>
       </table>
@@ -257,6 +257,11 @@
           <button class="btn danger sm" onclick="stopJob()">停止当前任务</button>
         </h3>
         <div id="jobStatusBox" class="muted">空闲</div>
+        <div id="jobProgressBox" hidden style="margin-top:12px">
+          <div id="jobProgressText" class="muted" aria-live="polite"></div>
+          <progress id="jobProgressBar" max="100" value="0" aria-label="实验完成进度" style="width:100%;height:20px;accent-color:var(--accent, #38bdf8)"></progress>
+          <div class="muted" style="font-size:12px">进度按已结束的题目／轮次统计，包含失败；不代表成功率。</div>
+        </div>
         <pre id="jobLogPre" class="code" style="max-height:200px; overflow-y:auto;">暂无运行日志</pre>
       </div>
     </div>
@@ -329,6 +334,9 @@
         <div class="toolbar">
           <input id="evalOutName" type="text" value="eval_exp3c_uiv2_self_heal" placeholder="输出目录名" />
           <select id="evalLmSelect" title="选择评测使用的 LLM 模型（自动按 .env 路由智谱 / DeepSeek）"></select>
+          <label for="evalTemperature" title="采样温度：0 减少随机性；较高值增加输出多样性。部分模型支持范围可能更窄。">temperature
+            <input id="evalTemperature" type="number" value="0" min="0" max="2" step="any" required style="width:85px;" />
+          </label>
           <select id="evalKbSelect"></select>
           <select id="evalUiVersion">
             <option value="">UI: 沿用当前</option>
@@ -362,6 +370,10 @@
             <option value="30">30 题 (进阶)</option>
             <option value="50">50 题 (论文级)</option>
             <option value="100">100 题 (扩展)</option>
+          </select>
+          <select id="evalExecutionMode" style="display:none;" title="执行模式（WebShop 支持）：Function Calling 优先调已验证技能，并内置 execute_playwright_code 兜底">
+            <option value="codegen" selected>执行: CodeGen（纯写代码）</option>
+            <option value="function_calling">执行: Function Calling + CodeGen 兜底</option>
           </select>
           <label class="muted">安全门控：</label>
           <select id="evalSafetyPolicy">
@@ -428,6 +440,8 @@ function switchTab(name, btn) {
 function onEvalBenchmarkChange() {
   const isWs = document.getElementById('evalBenchmarkType').value === 'eval_webshop';
   document.getElementById('evalWebshopNum').style.display = isWs ? 'inline-block' : 'none';
+  const execModeEl = document.getElementById('evalExecutionMode');
+  if (execModeEl) execModeEl.style.display = isWs ? 'inline-block' : 'none';
   document.getElementById('evalOutName').value = isWs ? 'eval_webshop_p1k_ours' : 'eval_Exp_4A_2';
   // 自动定位匹配该靶场的最新技能库
   const evalKbSel = document.getElementById('evalKbSelect');
@@ -789,8 +803,22 @@ async function rollbackSkill(skillName, targetVersion) {
   }
 }
 
+async function deleteEvalRun(name, button) {
+  if (!confirm(`确定删除实验「${name}」？\n实验将从对比表、逐题矩阵和轨迹列表中移除，文件移入 logs/.deleted_evals 保留。`)) return;
+  button.disabled = true;
+  try {
+    await fetchJson('/api/eval-runs/' + encodeURIComponent(name), { method: 'DELETE' });
+    await loadTasksAndEvals();
+  } catch (error) {
+    alert('删除失败：' + error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function loadTasksAndEvals() {
-  const [tData, eData] = await Promise.all([fetchJson('/api/tasks'), fetchJson('/api/eval-runs')]);
+  const [tData, eData, apiSchema] = await Promise.all([fetchJson('/api/tasks'), fetchJson('/api/eval-runs'), fetchJson('/openapi.json')]);
+  const canDeleteEval = !!apiSchema.paths?.['/api/eval-runs/{run_name}']?.delete;
   const tasks = tData.tasks || [];
   const evals = eData.evals || [];
 
@@ -822,7 +850,7 @@ async function loadTasksAndEvals() {
       : '<span class="muted">-</span>';
     return `
     <tr>
-      <td><b>${esc(e.name)}</b><div class="muted">${esc(e.lm_name)}</div></td>
+      <td><b>${esc(e.name)}</b><div class="muted">${esc(e.lm_name)}</div>${e.temperature != null ? `<div class="muted">temperature: ${esc(e.temperature)}</div>` : ''}</td>
       <td class="muted">${esc(e.kb_prefix || '无（零样本）')}</td>
       <td>${uiBadge}${healBadge}${fpBadge}${kvBadge}</td>
       <td>${srHtml}</td>
@@ -834,8 +862,9 @@ async function loadTasksAndEvals() {
         ${deltaTok}
       </td>
       <td>${rhInfo}</td>
+      <td><button class="btn danger sm" data-run="${esc(e.name)}" ${canDeleteEval ? '' : 'disabled title="当前后台尚未加载删除接口，请在实验结束后重启 Dashboard"'} onclick="deleteEvalRun(this.dataset.run, this)">删除实验</button></td>
     </tr>
-  `;}).join('') : '<tr><td colspan="8" class="muted">暂无 logs/eval_* 评测结果</td></tr>';
+  `;}).join('') : '<tr><td colspan="9" class="muted">暂无 logs/eval_* 评测结果</td></tr>';
 
   // Self-Healing Hotfix Log across all eval runs
   const allHotfixes = [];
@@ -966,6 +995,14 @@ async function pollJobStatus() {
   const st = await fetchJson('/api/jobs/status');
   const badge = st.running ? '<span class="badge b-amber">运行中</span>' : (st.returncode === 0 ? '<span class="badge b-green">已完成</span>' : (st.returncode != null ? '<span class="badge b-red">退出码 ' + st.returncode + '</span>' : '<span class="badge b-blue">空闲</span>'));
   document.getElementById('jobStatusBox').innerHTML = `${badge} <span class="muted">${esc(st.command || '等待下发任务')}</span>`;
+  const progress = st.progress;
+  document.getElementById('jobProgressBox').hidden = !progress;
+  if (progress) {
+    const bar = document.getElementById('jobProgressBar');
+    bar.value = progress.percent;
+    const phase = st.running ? (progress.completed === progress.total ? '收尾中' : '执行中') : (st.returncode === 0 ? '已完成' : '已结束／中断');
+    document.getElementById('jobProgressText').textContent = `${phase} · ${progress.completed}/${progress.total} ${progress.unit} · ${progress.percent}%` + (st.running && progress.active.length ? ` · 当前：${progress.active.join('、')}` : '');
+  }
   if (st.log_tail) {
     const pre = document.getElementById('jobLogPre');
     pre.textContent = st.log_tail;
@@ -1076,12 +1113,16 @@ async function startExploreJob() {
 
 async function startEvalJob() {
   try {
+    const temperatureInput = document.getElementById('evalTemperature');
+    if (!temperatureInput.reportValidity()) return;
+    const temperature = Number(temperatureInput.value);
     await fetchJson('/api/jobs/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         job_type: document.getElementById('evalBenchmarkType').value || 'eval',
         out_name: document.getElementById('evalOutName').value,
+        temperature,
         lm_name: (document.getElementById('evalLmSelect') && document.getElementById('evalLmSelect').value) || null,
         num_tasks: parseInt(document.getElementById('evalWebshopNum').value, 10) || 20,
         kb_prefix: document.getElementById('evalKbSelect').value || null,
@@ -1093,6 +1134,7 @@ async function startEvalJob() {
         enable_fast_path: document.getElementById('chkEvalFastPath').checked,
         safety_policy: document.getElementById('evalSafetyPolicy').value,
         enable_kv_cache_context: document.getElementById('chkEvalKvCache').checked,
+        execution_mode: (document.getElementById('evalExecutionMode') && document.getElementById('evalExecutionMode').value) || 'codegen',
       })
     });
     await pollJobStatus();

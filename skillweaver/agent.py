@@ -482,6 +482,7 @@ def _create_codegen_prompt(
     previous_attempt_code: str | None = None,
     is_explore_task: bool = False,
     loop_warning: str | None = None,
+    working_memory_text: str | None = None,
 ):
     """组装"这一步该干什么"的提示词，发给 LLM 让它写 act(page) 代码。
 
@@ -552,6 +553,9 @@ def _create_codegen_prompt(
         loop_warning=loop_warning,
     )
 
+    if working_memory_text:
+        user_text_prompt += f"\n\n{working_memory_text}"
+
     # 纠错分支：把上次的代码和报错一起附上，让 LLM 照着改
     if errors is not None:
         assert (
@@ -621,6 +625,7 @@ def build_kv_cache_friendly_messages(
     previous_attempt_code: str | None = None,
     is_explore_task: bool = False,
     loop_warning: str | None = None,
+    working_memory_text: str | None = None,
     max_obs_chars: int | None = DEFAULT_MAX_OBS_CHARS,
     mask_high_watermark_chars: int | None = DEFAULT_MASK_HIGH_WATERMARK_CHARS,
     mask_epoch_stride: int = DEFAULT_MASK_EPOCH_STRIDE,
@@ -726,6 +731,8 @@ def build_kv_cache_friendly_messages(
             "DISABLED FUNCTIONS (do NOT call these):\n"
             + "\n".join(f"- {fn}" for fn in disabled_function_names)
         )
+    if working_memory_text:
+        curr_sections.append(working_memory_text)
     if loop_warning:
         curr_sections.append(loop_warning)
     if errors is not None and previous_attempt_code is not None:
@@ -777,12 +784,15 @@ async def codegen_generate(
     as_reference_only=False,
     is_explore_task: bool = False,
     loop_warning: str | None = None,
+    working_memory_text: str | None = None,
     enable_kv_cache_context: bool = True,
 ):
     errors: str | None = None
     previous_attempt_code: str | None = None
     max_attempts = 5
-    for _ in range(max_attempts):  # 最多重试 5 次，确保生成的代码语法合法、没调禁用函数
+    for generation_attempt in range(
+        max_attempts
+    ):  # 最多重试 5 次，确保生成的代码语法合法、没调禁用函数
         if enable_kv_cache_context:
             prompt = build_kv_cache_friendly_messages(
                 lm,
@@ -797,6 +807,7 @@ async def codegen_generate(
                 previous_attempt_code,
                 is_explore_task=is_explore_task,
                 loop_warning=loop_warning,
+                working_memory_text=working_memory_text,
             )
         else:
             prompt = _create_codegen_prompt(
@@ -812,6 +823,7 @@ async def codegen_generate(
                 previous_attempt_code,
                 is_explore_task=is_explore_task,
                 loop_warning=loop_warning,
+                working_memory_text=working_memory_text,
             )
 
         response = await lm(
@@ -824,6 +836,8 @@ async def codegen_generate(
         )
         if not isinstance(response, dict):
             response = {}
+        response["validation_failures"] = generation_attempt
+        response["validation_attempts"] = generation_attempt + 1
         last_msg = prompt[-1]["content"]
         response["prompt"] = (
             last_msg[0]["text"] if isinstance(last_msg, list) else str(last_msg)
@@ -1264,4 +1278,217 @@ from skillweaver.agent import vars
         # we can avoid patching the same line multiple times in the same run (because this will only happen when we run a loop,
         # and we don't want to be stuck patching a lot)
         "recovery_results": recovery_results,
+    }
+
+
+def build_tool_calling_messages(
+    lm,
+    states,
+    actions,
+    task,
+    disabled_function_names=None,
+    loop_warning=None,
+    is_explore_task=False,
+    working_memory_text=None,
+):
+    """Frozen task prefix, paired OpenAI calls/results, bounded observations."""
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You control an existing browser using tools. Prefer retrieved Verified skills. "
+                "Use run_skill_sequence for 2-4 grounded sequential calls without another observation. "
+                "Inspect the page first if arguments depend on unseen UI. Use execute_playwright_code "
+                "for unsupported actions, with accessibility selectors and async def act(page). "
+                "Do not launch browsers or recurse into act. Stop after verified completion using terminate_task. "
+                "Never replay a completed prefix of a failed batch. Tool errors are observations, not completion."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Task: {task}\n"
+            + (
+                "Offline exploration: choose concrete visible entities; never request human input."
+                if is_explore_task
+                else "Complete and verify the requested outcome."
+            ),
+        },
+    ]
+    observations = [
+        codegen_action_to_string(
+            a,
+            include_recoveries=True,
+            include_action=False,
+            max_obs_chars=DEFAULT_MAX_OBS_CHARS,
+        )
+        or "(No output.)"
+        for a in actions
+    ]
+    cutoff = compute_epoch_mask_cutoff([len(s) for s in observations])
+    for i, action in enumerate(actions):
+        calls = action.get("tool_calls") or []
+        if calls:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": action.get("step_by_step_reasoning") or "",
+                    "tool_calls": [
+                        {
+                            "id": c["id"],
+                            "type": "function",
+                            "function": {
+                                "name": c["name"],
+                                "arguments": c.get("raw_arguments")
+                                or json.dumps(c.get("arguments"), ensure_ascii=False),
+                            },
+                        }
+                        for c in calls
+                    ],
+                }
+            )
+            results = action.get("tool_results") or []
+            for n, call in enumerate(calls):
+                if i < cutoff:
+                    content = build_masked_observation_summary(i, action)
+                else:
+                    result = (
+                        results[n]
+                        if n < len(results)
+                        else {
+                            "validation_error": "Missing dispatch receipt; execution not confirmed"
+                        }
+                    )
+                    execution = result.get("execution_result") or {}
+                    header = json.dumps({
+                        "receipt_class": result.get("receipt_class"),
+                        "validation_error": result.get("validation_error", ""),
+                        "exception": execution.get("exception"),
+                        "terminate_with_result": result.get("terminate_with_result", ""),
+                    }, ensure_ascii=False, default=str)
+                    # Keep failure/stop information ahead of potentially huge output.
+                    # The saved action is the full audit record, including all batch steps.
+                    payload = {"output": execution.get("output"), "stdout": execution.get("stdout", ""),
+                               "warnings": execution.get("warnings", [])}
+                    content = header + "\n" + compact_output_for_prompt(
+                        payload, max_chars=max(200, DEFAULT_MAX_OBS_CHARS - len(header)),
+                        offload_path=execution.get("offload_path"))
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "name": call["name"],
+                        "content": content,
+                    }
+                )
+        else:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": action.get("python_code")
+                    or action.get("terminate_with_result")
+                    or "Previous FastPath attempt",
+                }
+            )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        build_masked_observation_summary(i, action)
+                        if i < cutoff
+                        else observations[i]
+                    ),
+                }
+            )
+    state = states[-1]
+    tail_parts = [
+        f"Current URL: {state.url}\nTitle: {state.title}\nAccessibility Tree:\n{state.get_axtree_string()}",
+        f"Disabled skills: {disabled_function_names or []}",
+    ]
+    if working_memory_text:
+        tail_parts.append(working_memory_text)
+    if loop_warning:
+        tail_parts.append(loop_warning)
+    content = "\n\n".join(tail_parts)
+    messages.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": content},
+                lm.image_url_content_piece(state.screenshot),
+            ],
+        }
+    )
+    return messages
+
+
+async def tool_calling_generate(
+    lm,
+    states,
+    actions,
+    task,
+    dispatcher,
+    loop_warning=None,
+    is_explore_task=False,
+    working_memory_text=None,
+):
+    """Generate a real OpenAI tool call and return legacy-compatible audit fields."""
+    from skillweaver.execution.tool_dispatcher import ToolDispatchResult, error_outcome
+
+    display_disabled = list(
+        dict.fromkeys([*(dispatcher.disabled or []), *getattr(dispatcher, "cooldown_skills", {}).keys()])
+    )
+    messages = build_tool_calling_messages(
+        lm,
+        states,
+        actions,
+        task,
+        display_disabled,
+        loop_warning,
+        is_explore_task,
+        working_memory_text=working_memory_text,
+    )
+    response = await lm(
+        messages,
+        tools=dispatcher.tools(),
+        tool_choice="required",
+        parallel_tool_calls=False,
+        return_tool_calls_raw=True,
+        key="tool_calling",
+    )
+    calls = response.get("tool_calls") or []
+    if not calls:
+        raise ValueError("Provider returned no required tool_calls")
+    results = []
+    for call in calls:
+        if len(calls) > 1:
+            # Never allow parallel skill side effects, even if a provider ignores the flag.
+            reason = "Only one tool call per round is allowed; use run_skill_sequence for ordered calls. No calls executed."
+            result = ToolDispatchResult(
+                call["id"],
+                call["name"],
+                call.get("arguments"),
+                execution_result=error_outcome(reason),
+                validation_error=reason,
+            )
+        else:
+            result = await dispatcher.dispatch(call)
+        results.append(result.to_dict())
+    single = results[0]
+    return {
+        "step_by_step_reasoning": response.get("content") or "",
+        "python_code": (
+            ""
+            if single["terminate_with_result"]
+            else single["equivalent_python_code"] or "# Tool rejected before execution"
+        ),
+        "terminate_with_result": single["terminate_with_result"],
+        "result": single["execution_result"],
+        "hotfix_events": single["execution_result"].get("hotfix_events", []),
+        "tool_calls": calls,
+        "tool_call": calls[0],
+        "tool_results": results,
+        "_tool_dispatched": True,
+        "validation_failures": sum(bool(r["validation_error"]) for r in results),
+        "validation_attempts": len(results),
     }

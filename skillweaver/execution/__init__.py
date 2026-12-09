@@ -30,18 +30,28 @@ from skillweaver.execution.schema_guard import (
     build_skill_json_schema,
     validate_skill_arguments,
 )
+from skillweaver.execution.working_memory import (
+    EntityNote,
+    MemoryStepUpdate,
+    QueryAttempt,
+    TaskWorkingMemory,
+)
 
 __all__ = [
+    "EntityNote",
     "EpistemicGateDecision",
     "FastPathExecutor",
     "FastPathResult",
+    "MemoryStepUpdate",
     "ParamObservability",
+    "QueryAttempt",
     "ReceiptOutcome",
     "RiskLevel",
     "SafetyDecision",
     "SafetyPolicy",
     "SchemaValidationResult",
     "SkillCapability",
+    "TaskWorkingMemory",
     "build_pydantic_model_for_skill",
     "build_skill_json_schema",
     "capability_satisfies_task",
@@ -57,3 +67,8 @@ __all__ = [
     "validate_skill_arguments",
     "validate_skill_receipt",
 ]
+
+from skillweaver.execution.skill_catalog import SkillCatalog, SkillProfile, SkillRecommendation
+from skillweaver.execution.failure_attribution import FailureCategory, classify_failure
+
+__all__ += ["SkillCatalog", "SkillProfile", "SkillRecommendation", "FailureCategory", "classify_failure"]

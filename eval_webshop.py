@@ -21,6 +21,7 @@
 """
 
 from __future__ import annotations
+from skillweaver.util.job_progress import JobProgress
 
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -48,7 +49,7 @@ from skillweaver.environment.patches import apply_patches
 from skillweaver.evolution.self_healer import ProductionSelfHealer
 from skillweaver.evolution.versioned_store import VersionedSkillStore
 from skillweaver.knowledge_base.knowledge_base import KnowledgeBase, load_knowledge_base
-from skillweaver.lm import LM
+from skillweaver.lm import LM, resolve_lm_temperature
 from skillweaver.util.perfmon import monitor
 
 dotenv.load_dotenv(override=True)
@@ -98,9 +99,16 @@ async def run_webshop_eval(
     enable_fast_path: bool = False,
     enable_kv_cache_context: bool = True,
     auto_server: bool = False,
+    execution_mode: str = "codegen",
+    retrieval_top_k: int = 3,
+    retrieval_layer_routing: Optional[str] = None,
+    temperature: Optional[float] = None,
 ) -> None:
     if enable_self_heal:
         raise ValueError("Formal evaluation is read-only. Run skill healing and pruning in exploration.")
+    if execution_mode not in {"codegen", "function_calling"}:
+        raise ValueError(f"Unknown execution_mode: {execution_mode}")
+    temperature = resolve_lm_temperature(temperature)
     kb = load_knowledge_base(kb_prefix) if kb_prefix else KnowledgeBase()
     if auto_server:
         port = int(base_url.rstrip("/").split(":")[-1])
@@ -116,7 +124,7 @@ async def run_webshop_eval(
         raise RuntimeError(f"No WebShop tasks found for split={split!r}.")
 
     effective_allow_recovery = bool(allow_recovery or enable_self_heal)
-    lm = LM(lm_name)
+    lm = LM(lm_name, default_kwargs={"temperature": temperature} if temperature is not None else {})
     if kb_prefix:
         kb.hide_unverified = True
 
@@ -141,8 +149,12 @@ async def run_webshop_eval(
             "num_tasks": len(recs),
             "kb_prefix": kb_prefix,
             "lm_name": lm_name,
+            "temperature": temperature,
+            "execution_mode": execution_mode,
             "ui_version": "webshop",
             "retrieval_mode": retrieval_mode,
+            "retrieval_top_k": retrieval_top_k,
+            "retrieval_layer_routing": retrieval_layer_routing or "two_tier",
             "enable_loop_guard": enable_loop_guard,
             "allow_recovery": effective_allow_recovery,
             "enable_self_heal": enable_self_heal,
@@ -154,6 +166,11 @@ async def run_webshop_eval(
             "avg_r_att": round(sum(r["r_att"] for r in recs) / cnt, 4),
             "avg_r_opt": round(sum(r["r_opt"] for r in recs) / cnt, 4),
             "avg_r_price": round(sum(r["r_price"] for r in recs) / cnt, 4),
+            "validation_failure_rate": round(
+                sum(r["validation_failures"] for r in recs)
+                / max(sum(r["validation_attempts"] for r in recs), 1),
+                4,
+            ),
             "avg_steps": round(sum(r["steps"] for r in recs) / cnt, 2),
             "avg_time_s": round(sum(r["time_s"] for r in recs) / cnt, 2),
             "avg_tokens": round(sum(r["tokens"] for r in recs) / cnt, 1),
@@ -165,8 +182,10 @@ async def run_webshop_eval(
         }
 
     results = []
+    progress = JobProgress(len(tasks), "题")
     async with async_playwright() as p:
         for item in tasks:
+            progress.begin(item["task_id"] if "task_id" in item else item["id"])
             tid = item["task_id"]
             session_id = uuid4().hex
             cookies = {"webshop_session": session_id}
@@ -207,6 +226,9 @@ async def run_webshop_eval(
                     enable_fast_path=enable_fast_path,
                     enable_kv_cache_context=enable_kv_cache_context,
                     terminal_url_patterns=["/done"],
+                    execution_mode=execution_mode,
+                    retrieval_top_k=retrieval_top_k,
+                    retrieval_layer_routing=retrieval_layer_routing,
                 )
             except Exception as exc:
                 # 单题异常隔离：落盘完整 traceback 并继续评测剩余题目，避免单题偶发故障毁掉整轮长评测
@@ -254,9 +276,16 @@ async def run_webshop_eval(
                 "cached_tokens": cached_tokens,
                 "recovery_count": recov_cnt,
                 "hotfix_count": hotfix_cnt,
+                "validation_failures": sum(
+                    a.get("validation_failures", 0) for a in actions
+                ),
+                "validation_attempts": sum(
+                    a.get("validation_attempts", 1) for a in actions
+                ),
                 "error": task_error,
             }
             results.append(rec)
+            progress.finish(item["task_id"] if "task_id" in item else item["id"])
             # 每完成一题增量落盘 summary.json，即使中途手动停止也保留全部已完成结果
             with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
                 json.dump(_build_summary(results), f, indent=2, ensure_ascii=False)
@@ -294,6 +323,10 @@ def cli(
     enable_fast_path: bool = False,
     enable_kv_cache_context: bool = True,
     auto_server: bool = False,
+    execution_mode: str = "codegen",
+    retrieval_top_k: int = 3,
+    retrieval_layer_routing: Optional[str] = None,
+    temperature: Optional[float] = None,
 ):
     exit_code = 0
     try:
@@ -302,6 +335,7 @@ def cli(
                 base_url=base_url,
                 kb_prefix=kb_prefix,
                 lm_name=lm_name,
+                temperature=temperature,
                 out_dir=out_dir,
                 split=split,
                 num_tasks=num_tasks,
@@ -313,6 +347,9 @@ def cli(
                 enable_fast_path=enable_fast_path,
                 enable_kv_cache_context=enable_kv_cache_context,
                 auto_server=auto_server,
+                execution_mode=execution_mode,
+                retrieval_top_k=retrieval_top_k,
+                retrieval_layer_routing=retrieval_layer_routing,
             )
         )
     except Exception:

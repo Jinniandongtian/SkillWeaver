@@ -128,6 +128,22 @@ def test_dashboard_observability_and_security():
         idx_seed = captured["cmd"].index("--curriculum-seed")
         assert captured["cmd"][idx_seed + 1] == "77"
 
+        # 7. WebShop execution_mode toggle in UI & API command wiring
+        assert "evalExecutionMode" in r_idx.text
+        r_ws_fc = client.post(
+            "/api/jobs/start",
+            json={
+                "job_type": "eval_webshop",
+                "out_name": "eval_ws_fc_unit_test_tmp",
+                "num_tasks": 10,
+                "execution_mode": "function_calling",
+            },
+        )
+        assert r_ws_fc.status_code == 200
+        assert "--execution-mode" in captured["cmd"]
+        idx_em = captured["cmd"].index("--execution-mode")
+        assert captured["cmd"][idx_em + 1] == "function_calling"
+
 
 if __name__ == "__main__":
     test_ops_admin_runtime_ui_version_toggle()

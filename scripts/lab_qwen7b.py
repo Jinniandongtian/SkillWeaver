@@ -13,6 +13,32 @@ import subprocess
 import sys
 
 
+def sync_file(ssh: list[str], host: str, path: Path) -> None:
+    """Upload deployment assets without stdin (Windows OpenSSH compatibility)."""
+    source = base64.b64encode(path.read_bytes()).decode('ascii')
+    for offset in range(0, len(source), 512):
+        mode = 'WriteAllText' if offset == 0 else 'AppendAllText'
+        remote = (
+            "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+            "$root=Join-Path $env:USERPROFILE 'SkillWeaver-Qwen7B'; "
+            "New-Item -ItemType Directory -Force -Path $root | Out-Null; "
+            f"[IO.File]::{mode}((Join-Path $root 'script-upload.b64'),'{source[offset:offset+512]}'); "
+        )
+        encoded = base64.b64encode(remote.encode('utf-16-le')).decode('ascii')
+        subprocess.run(ssh + [host, 'powershell', '-NoProfile', '-EncodedCommand', encoded],
+                       check=True, timeout=30, stdout=subprocess.DEVNULL)
+    filename = path.name.replace("'", "''")
+    remote = (
+        "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
+        "$root=Join-Path $env:USERPROFILE 'SkillWeaver-Qwen7B'; "
+        f"[IO.File]::WriteAllBytes((Join-Path $root '{filename}'),"
+        "[Convert]::FromBase64String([IO.File]::ReadAllText((Join-Path $root 'script-upload.b64')))); "
+    )
+    encoded = base64.b64encode(remote.encode('utf-16-le')).decode('ascii')
+    subprocess.run(ssh + [host, 'powershell', '-NoProfile', '-EncodedCommand', encoded],
+                   check=True, timeout=30)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['status', 'start', 'stop', 'tunnel'])
@@ -25,27 +51,9 @@ def main() -> int:
         return subprocess.call(ssh + ['-O', 'forward', '-L', '127.0.0.1:18087:127.0.0.1:18087', args.host])
 
     if args.sync_script:
-        script = Path(__file__).with_suffix('.ps1').read_text(encoding='utf-8')
-        source = base64.b64encode(script.encode('utf-8')).decode('ascii')
-        # Avoid stdin on Windows OpenSSH; keep each encoded command below cmd.exe's limit.
-        for offset in range(0, len(source), 512):
-            mode = 'WriteAllText' if offset == 0 else 'AppendAllText'
-            remote = (
-                "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
-                "$root=Join-Path $env:USERPROFILE 'SkillWeaver-Qwen7B'; "
-                "New-Item -ItemType Directory -Force -Path $root | Out-Null; "
-                f"[IO.File]::{mode}((Join-Path $root 'script-upload.b64'),'{source[offset:offset+512]}'); "
-            )
-            encoded = base64.b64encode(remote.encode('utf-16-le')).decode('ascii')
-            subprocess.run(ssh + [args.host, 'powershell', '-NoProfile', '-EncodedCommand', encoded],
-                           check=True, timeout=30, stdout=subprocess.DEVNULL)
-        remote = (
-            "$root=Join-Path $env:USERPROFILE 'SkillWeaver-Qwen7B'; "
-            "[IO.File]::WriteAllBytes((Join-Path $root 'lab_qwen7b.ps1'),"
-            "[Convert]::FromBase64String([IO.File]::ReadAllText((Join-Path $root 'script-upload.b64')))); "
-        )
-        encoded = base64.b64encode(remote.encode('utf-16-le')).decode('ascii')
-        subprocess.run(ssh + [args.host, 'powershell', '-NoProfile', '-EncodedCommand', encoded], check=True, timeout=30)
+        for path in (Path(__file__).with_suffix('.ps1'),
+                     Path(__file__).with_name('qwen25_coder_tools.jinja')):
+            sync_file(ssh, args.host, path)
     remote = (
         "$ProgressPreference='SilentlyContinue'; "
         "$script=Join-Path $env:USERPROFILE 'SkillWeaver-Qwen7B\\lab_qwen7b.ps1'; "

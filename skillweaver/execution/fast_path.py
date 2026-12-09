@@ -24,6 +24,7 @@ from typing import Any, Literal
 
 from aioconsole import aprint
 
+from skillweaver.util.json_safe import dataclass_to_json_dict
 from skillweaver.agent import codegen_do
 from skillweaver.environment import Browser
 from skillweaver.evolution.replay_gate import is_explicit_failure_receipt
@@ -416,11 +417,13 @@ class FastPathResult:
     python_code: str = ""
     execution_result: dict[str, Any] | None = None
     hotfix_events: list[dict[str, Any]] = field(default_factory=list)
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tool_results: list[dict[str, Any]] = field(default_factory=list)
     final_answer: str = ""
     latency_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return dataclass_to_json_dict(self)
 
 
 class FastPathExecutor:
@@ -481,6 +484,7 @@ class FastPathExecutor:
         fn: dict[str, Any],
         json_schema: dict[str, Any],
         previous_errors: list[str] | None = None,
+        execution_mode: str = "codegen",
     ) -> dict[str, Any]:
         """0 Vision Token 纯文本参数抽取与单技能可闭环判定。"""
         doc = (fn.get("docstring") or "").strip()
@@ -534,6 +538,70 @@ class FastPathExecutor:
             "   - `ungrounded_constraints`: list of task constraints whose exact UI label/value has not been observed yet (empty list [] if all constraints are directly grounded)."
         )
 
+        if execution_mode == "function_calling":
+            from skillweaver.knowledge_base.knowledge_base import (
+                get_openai_chat_tool_param,
+            )
+            from skillweaver.execution.tool_dispatcher import (
+                function_tool,
+                object_schema,
+            )
+
+            tools = [
+                get_openai_chat_tool_param(fn),
+                function_tool(
+                    "defer_to_slow_path",
+                    "Defer if the single skill cannot fully complete the task with grounded arguments.",
+                    object_schema({"reason": {"type": "string"}}, ["reason"]),
+                ),
+            ]
+            fc_prompt = (
+                f"User Task:\n{task_string}\n\nCandidate: {fn['name']}\n"
+                f"Static capability: {skill_cap}\n{affordance_hint}{err_block}\n"
+                "Call this skill only if it alone fully completes the task and ALL outcome-critical "
+                "arguments (including optional selection/filter values) are grounded. "
+                "Defer if an irreversible commit requires observing downstream UI labels, options, "
+                "existing field values, titles or identifiers first; do not hide these constraints "
+                "behind None/empty defaults. Defer if multiple skills or unsupported capabilities "
+                "are needed. Put only the skill's actual parameters in its tool arguments."
+            )
+            response = await lm(
+                [
+                    {
+                        "role": "system",
+                        "content": "Select the skill only when it alone fully completes the task with grounded arguments. Otherwise call defer_to_slow_path. Never guess unseen UI values.",
+                    },
+                    {"role": "user", "content": fc_prompt},
+                ],
+                tools=tools,
+                tool_choice="required",
+                parallel_tool_calls=False,
+                return_tool_calls_raw=True,
+                key="fast_path_extract",
+            )
+            calls = response.get("tool_calls") or []
+            self._last_tool_calls = calls
+            if len(calls) != 1:
+                return {
+                    "can_handle_in_one_call": False,
+                    "reason": "Expected exactly one FastPath tool call",
+                }
+            call = calls[0]
+            if call["name"] == "defer_to_slow_path":
+                return {
+                    "can_handle_in_one_call": False,
+                    "reason": (call.get("arguments") or {}).get("reason", "Deferred"),
+                }
+            if call["name"] != fn["name"] or not isinstance(
+                call.get("arguments"), dict
+            ):
+                raise ValueError("Invalid FastPath skill call")
+            return {
+                "can_handle_in_one_call": True,
+                "args": call["arguments"],
+                "reason": response.get("content", ""),
+            }
+
         response = await lm(
             [
                 {
@@ -558,7 +626,15 @@ class FastPathExecutor:
         )
         return response
 
-    async def try_execute(
+    async def try_execute(self, *args, **kwargs):
+        self._last_tool_calls = []
+        self._last_tool_results = []
+        result = await self._try_execute_impl(*args, **kwargs)
+        result.tool_calls = self._last_tool_calls
+        result.tool_results = self._last_tool_results
+        return result
+
+    async def _try_execute_impl(
         self,
         browser: Browser,
         lm: LM,
@@ -572,6 +648,7 @@ class FastPathExecutor:
         disabled_function_names: list[str] | None = None,
         task_id: str = "",
         terminal_url_patterns: list[str] | None = None,
+        execution_mode: str = "codegen",
     ) -> FastPathResult:
         t0 = time.perf_counter()
         top_fn, top_prob, reason = self.select_candidate(
@@ -590,6 +667,24 @@ class FastPathExecutor:
         fn_source = top_fn["source"]
         json_schema = build_skill_json_schema(fn_source)
 
+        # Reject incompatible static capability before spending any LLM tokens.
+        if execution_mode == "function_calling":
+            static_cap = infer_skill_capability(
+                skill_name, source=fn_source, docstring=top_fn.get("docstring", "")
+            )
+            required_cap = infer_task_required_capability(
+                task_string, terminal_url_patterns=terminal_url_patterns
+            )
+            if not capability_satisfies_task(static_cap, required_cap):
+                return FastPathResult(
+                    attempted=False,
+                    fallback_to_slow=True,
+                    skill_name=skill_name,
+                    skill_capability=static_cap,
+                    rerank_prob=top_prob,
+                    fallback_reason=f"CapabilityVeto: {static_cap} cannot complete {required_cap}",
+                )
+
         # 1. 纯文本参数抽取（0 Vision Token）+ 最多 1 次 Pydantic 纠错重试
         validated_res = None
         last_extract: dict[str, Any] = {}
@@ -597,7 +692,16 @@ class FastPathExecutor:
         for _attempt in range(2):
             try:
                 extract = await self.extract_args_text_only(
-                    lm, task_string, top_fn, json_schema, previous_errors=prev_errors
+                    lm,
+                    task_string,
+                    top_fn,
+                    json_schema,
+                    previous_errors=prev_errors,
+                    **(
+                        {"execution_mode": execution_mode}
+                        if execution_mode == "function_calling"
+                        else {}
+                    ),
                 )
             except Exception as e:
                 return FastPathResult(
@@ -628,7 +732,19 @@ class FastPathExecutor:
                     latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 )
 
-            validated_res = validate_skill_arguments(fn_source, last_extract.get("args") or {})
+            raw_args = last_extract.get("args") or {}
+            if execution_mode == "function_calling":
+                from skillweaver.knowledge_base.generate_schema import (
+                    coerce_arguments_to_function_ast,
+                )
+
+                fn_node = next(
+                    n
+                    for n in ast.parse(fn_source).body
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                )
+                raw_args = coerce_arguments_to_function_ast(fn_node, raw_args)
+            validated_res = validate_skill_arguments(fn_source, raw_args)
             if validated_res.valid:
                 break
             prev_errors = validated_res.errors
@@ -735,17 +851,43 @@ class FastPathExecutor:
         )
 
         await aprint(f"⚡ [FastPath] Direct execution of Verified skill `{skill_name}` (prob={top_prob})")
-        exec_result = await codegen_do(
-            browser=browser,
-            knowledge_base=knowledge_base,
-            code=code,
-            filename=f"{store_dir}/py_fast_0.py",
-            disabled_function_names=disabled_function_names if disabled_function_names is not None else [],
-            allow_recovery=allow_recovery,
-            recovery_lm=lm,
-            as_reference_only=False,
-            safety_policy=self.safety_policy,
-        )
+        if execution_mode == "function_calling":
+            from skillweaver.execution.tool_dispatcher import ToolDispatcher
+
+            dispatcher = ToolDispatcher(
+                browser=browser,
+                knowledge_base=knowledge_base,
+                visible_functions=[top_fn],
+                disabled_function_names=(
+                    disabled_function_names
+                    if disabled_function_names is not None
+                    else []
+                ),
+                store_dir=store_dir,
+                lm=lm,
+                allow_recovery=allow_recovery,
+                safety_policy=self.safety_policy,
+            )
+            dispatched = await dispatcher.dispatch(self._last_tool_calls[0])
+            self._last_tool_results = [dispatched.to_dict()]
+            code = dispatched.equivalent_python_code
+            exec_result = dispatched.execution_result
+        else:
+            exec_result = await codegen_do(
+                browser=browser,
+                knowledge_base=knowledge_base,
+                code=code,
+                filename=f"{store_dir}/py_fast_0.py",
+                disabled_function_names=(
+                    disabled_function_names
+                    if disabled_function_names is not None
+                    else []
+                ),
+                allow_recovery=allow_recovery,
+                recovery_lm=lm,
+                as_reference_only=False,
+                safety_policy=self.safety_policy,
+            )
 
         hotfix_dicts: list[dict[str, Any]] = []
         recovs = exec_result.get("recovery_results") or []

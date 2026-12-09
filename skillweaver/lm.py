@@ -1,8 +1,10 @@
 import asyncio
 import json
+import math
 import os
 import time
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 import aioconsole
 import anthropic
@@ -26,6 +28,34 @@ NoArgs = object()
 
 ResponseFormatT = TypeVar("ResponseFormatT")
 HF_QWEN_MODEL = "Qwen/Qwen2.5-Coder-7B-Instruct"
+HF_QWEN35_MODEL = "Qwen/Qwen3.5-9B:deepinfra"
+
+
+class LocalModelResponseError(RuntimeError):
+    """A local backend response cannot satisfy the requested execution protocol."""
+
+
+def _is_local_qwen(model: str, base_url: str | None) -> bool:
+    return is_huggingface_qwen(model) and urlsplit(base_url or "").hostname in {
+        "127.0.0.1", "localhost", "::1"
+    }
+
+
+def resolve_lm_temperature(temperature: float | None = None) -> float | None:
+    """Resolve an evaluation override once, keeping explicit zero ahead of the environment."""
+    value = temperature if temperature is not None else os.getenv("LM_TEMPERATURE")
+    if value is None:
+        return None
+    value = float(value)
+    if not math.isfinite(value) or not 0 <= value <= 2:
+        raise ValueError("temperature must be a finite number between 0 and 2")
+    return value
+
+
+def is_huggingface_inference_qwen(model_name: str) -> bool:
+    """A provider suffix explicitly selects HF Router, independently of local HF endpoints."""
+    name, separator, provider = model_name.partition(":")
+    return bool(separator and provider and name.lower() == "qwen/qwen3.5-9b")
 
 
 def is_huggingface_qwen(model_name: str) -> bool:
@@ -120,6 +150,11 @@ def _should_send_hf_response_format(base_url: str | None, served_model: str | No
 
 
 def get_openai_connection_config(model_name: str) -> tuple[str | None, str | None]:
+    if is_huggingface_inference_qwen(model_name):
+        return (
+            os.getenv("HF_INFERENCE_BASE_URL") or "https://router.huggingface.co/v1",
+            os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_API_KEY") or None,
+        )
     if model_name.lower() == "qwen/qwen3.5-9b":
         return (
             os.getenv("SILICONFLOW_BASE_URL") or "https://api.siliconflow.cn/v1",
@@ -158,16 +193,36 @@ async def completion_openai(
     tools: list[Function] = [],
     args: dict = NoArgs,  # type: ignore
     key="general",
+    tool_choice="required",
+    parallel_tool_calls=False,
+    return_tool_calls_raw=False,
 ) -> Any:
     if args is NoArgs:
         args = {}
     else:
         args = {**args}
 
+    tool_choice = args.pop("tool_choice", tool_choice)
+    parallel_tool_calls = args.pop("parallel_tool_calls", parallel_tool_calls)
+    return_tool_calls_raw = args.pop("return_tool_calls_raw", return_tool_calls_raw)
+    if os.getenv("LM_TEMPERATURE") is not None:
+        args.setdefault("temperature", float(os.environ["LM_TEMPERATURE"]))
+    # Work on a private copy: provider fallback must not mutate the task tool registry.
+    import copy
+
+    tools = copy.deepcopy(tools)
+    omit_parallel = False
     base_url, _ = get_openai_connection_config(model)
     base_url_l = (base_url or "").lower()
+    local_qwen = _is_local_qwen(model, base_url)
+    if local_qwen and not any(k in args for k in ("max_tokens", "max_completion_tokens")):
+        limit = int(os.getenv("LAB_QWEN_MAX_OUTPUT_TOKENS", "1024"))
+        if limit <= 0:
+            raise ValueError("LAB_QWEN_MAX_OUTPUT_TOKENS must be positive")
+        args["max_tokens"] = limit
     model_l = model.lower()
     is_hf_qwen = is_huggingface_qwen(model)
+    is_hf_router_qwen = is_huggingface_inference_qwen(model)
     is_siliconflow_qwen = model_l == "qwen/qwen3.5-9b"
     is_zhipu = "bigmodel.cn" in base_url_l or "zhipu" in base_url_l or model_l.startswith("glm-")
     is_deepseek = "deepseek" in base_url_l or model_l.startswith("deepseek")
@@ -203,7 +258,7 @@ async def completion_openai(
     hf_served_model = os.getenv("HUGGINGFACE_SERVED_MODEL") or ""
     send_hf_response_format = _should_send_hf_response_format(base_url, hf_served_model) if is_hf_qwen else True
     hf_response_format_disabled_by_error = False
-    siliconflow_json_object_fallback_by_error = False
+    json_object_fallback_by_error = False
 
     tries = 5
     backoff = 4
@@ -218,7 +273,7 @@ async def completion_openai(
                 }
             elif json_mode or (
                 json_schema
-                and (use_json_object_fallback or siliconflow_json_object_fallback_by_error)
+                and (use_json_object_fallback or json_object_fallback_by_error)
             ):
                 response_format = {"type": "json_object"}
             elif json_schema:
@@ -229,22 +284,37 @@ async def completion_openai(
             else:
                 response_format = {"type": "text"}
 
-            include_response_format = (not is_hf_qwen) or (
-                send_hf_response_format
-                and not hf_response_format_disabled_by_error
-                and response_format.get("type") != "text"
+            include_response_format = (
+                not tools
+                and (not is_hf_router_qwen or response_format.get("type") != "text")
+                and (
+                    (not is_hf_qwen)
+                    or (
+                        send_hf_response_format
+                        and not hf_response_format_disabled_by_error
+                        and response_format.get("type") != "text"
+                    )
+                )
             )
 
             # 生成请求体
             response: ChatCompletion = await client.chat.completions.create(
                 model=(hf_served_model or model) if is_hf_qwen else model,
                 messages=messages,  # type: ignore
-                **({"response_format": response_format} if include_response_format else {}),
+                **(
+                    {"response_format": response_format}
+                    if include_response_format
+                    else {}
+                ),
                 **(
                     {
                         "tools": tools,
-                        "tool_choice": "required",
-                        "parallel_tool_calls": False,
+                        "tool_choice": tool_choice,
+                        **(
+                            {"parallel_tool_calls": parallel_tool_calls}
+                            if not omit_parallel
+                            else {}
+                        ),
                     }
                     if len(tools) > 0
                     else {}
@@ -275,29 +345,49 @@ async def completion_openai(
             )
 
             if len(tools) > 0:
-                # Allow retries in case of errors.
-                fn_names = [t["name"] for t in tools]
-                # Assert that a tool call was made.
-                assert (
-                    msg.tool_calls is not None and len(msg.tool_calls) > 0
-                ), "Tool list provided, but no tool call was made."
-
-                assert (
-                    msg.tool_calls[0].function.name in fn_names
-                ), f"Unexpected tool name: {msg.tool_calls[0].function.name}"
-
-                try:
-                    arguments = json.loads(msg.tool_calls[0].function.arguments)
-                except json.JSONDecodeError:
-                    print("JSONDecodeError. Function call arguments:")
-                    print(msg.tool_calls[0].function.arguments)
-
-                    raise
-
-                return {
-                    "name": msg.tool_calls[0].function.name,
-                    "arguments": arguments,
-                }
+                calls = msg.tool_calls or []
+                if local_qwen and getattr(response.choices[0], "finish_reason", None) == "length":
+                    raise LocalModelResponseError(
+                        "Local Qwen reached its output-token limit before completing a tool call. "
+                        "Check llama.cpp's tool template/parser; increasing the timeout alone "
+                        "will not fix an endless text response."
+                    )
+                if not calls and tool_choice == "required":
+                    if local_qwen:
+                        raise LocalModelResponseError(
+                            "Local Qwen returned text without required native tool_calls. "
+                            "Verify llama.cpp tools support and its chat template before evaluation."
+                        )
+                    raise ValueError(
+                        "Required tool_calls missing; plain text is not executable."
+                    )
+                parsed_calls = []
+                for call in calls:
+                    raw = call.function.arguments
+                    try:
+                        arguments = json.loads(raw)
+                    except (json.JSONDecodeError, TypeError):
+                        if not return_tool_calls_raw:
+                            raise
+                        arguments = (
+                            None  # Dispatcher returns a matched validation receipt.
+                        )
+                    parsed_calls.append(
+                        {
+                            "id": call.id,
+                            "name": call.function.name,
+                            "raw_arguments": raw,
+                            "arguments": arguments,
+                        }
+                    )
+                if return_tool_calls_raw:
+                    return {"content": msg.content or "", "tool_calls": parsed_calls}
+                if not parsed_calls:
+                    return {"content": msg.content or "", "tool_calls": []}
+                names = [t.get("function", t)["name"] for t in tools]
+                if parsed_calls[0]["name"] not in names:
+                    raise ValueError("Unexpected tool name")
+                return {k: parsed_calls[0][k] for k in ("name", "arguments")}
 
             if msg.content is None:
                 await aioconsole.aprint("msg.content was None. msg:", msg)
@@ -316,15 +406,34 @@ async def completion_openai(
             else:
                 return msg.content
         except Exception as e:
+            if isinstance(e, LocalModelResponseError) or (
+                local_qwen and isinstance(e, openai.APIConnectionError)
+            ):
+                # The SDK has no transport retries for this backend. Do not repeat
+                # a timed-out long generation or a deterministic protocol mismatch.
+                raise
+            if tools and isinstance(e, openai.APIStatusError) and e.status_code == 400:
+                detail = str(e).lower()
+                if "parallel_tool_calls" in detail and not omit_parallel:
+                    omit_parallel = True
+                    continue
+                if "strict" in detail and any(
+                    "strict" in t.get("function", {}) for t in tools
+                ):
+                    for tool in tools:
+                        tool.get("function", {}).pop("strict", None)
+                    continue
             if (
-                is_siliconflow_qwen
+                (is_siliconflow_qwen or is_hf_router_qwen)
                 and json_schema is not None
-                and not siliconflow_json_object_fallback_by_error
+                and not json_object_fallback_by_error
                 and isinstance(e, openai.APIStatusError)
                 and e.status_code == 400
-                and any(tok in str(e).lower() for tok in ("response_format", "json_schema"))
+                and any(
+                    tok in str(e).lower() for tok in ("response_format", "json_schema")
+                )
             ):
-                siliconflow_json_object_fallback_by_error = True
+                json_object_fallback_by_error = True
                 messages = _prepare_messages(
                     messages,
                     json_schema=json_schema,
@@ -342,7 +451,11 @@ async def completion_openai(
             ):
                 hf_response_format_disabled_by_error = True
                 continue
-            if is_siliconflow_qwen and isinstance(e, openai.APIStatusError) and e.status_code in (401, 402, 403, 404):
+            if (
+                (is_siliconflow_qwen or is_hf_router_qwen)
+                and isinstance(e, openai.APIStatusError)
+                and e.status_code in (401, 402, 403, 404)
+            ):
                 # Authentication, balance and model-access errors need user action.
                 raise
             if "JSON" in str(type(e)).upper():
@@ -393,7 +506,19 @@ def _get_openai_client(model_name: str):
     """
     Get from environment variables.
     """
-    timeout_s = float(os.getenv("LM_TIMEOUT_SECONDS", "90.0"))
+    base_url, _ = get_openai_connection_config(model_name)
+    local_qwen = _is_local_qwen(model_name, base_url)
+    timeout_s = float(os.getenv("LM_TIMEOUT_SECONDS", "180.0" if local_qwen else "90.0"))
+
+    if is_huggingface_inference_qwen(model_name):
+        base_url, api_key = get_openai_connection_config(model_name)
+        if not api_key:
+            raise ValueError(
+                "Hugging Face Inference Providers requires HF_TOKEN with Inference Providers permission."
+            )
+        return openai.AsyncOpenAI(
+            api_key=api_key, base_url=base_url, timeout=timeout_s, max_retries=1
+        )
 
     if is_huggingface_qwen(model_name):
         base_url, api_key = get_openai_connection_config(model_name)
@@ -408,7 +533,7 @@ def _get_openai_client(model_name: str):
             api_key=api_key,
             base_url=base_url,
             timeout=timeout_s,
-            max_retries=1,
+            max_retries=0 if local_qwen else 1,
         )
 
     if model_name.lower() == "qwen/qwen3.5-9b":

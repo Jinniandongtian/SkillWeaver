@@ -37,6 +37,7 @@ async def create_skill_library_prompt(
     enable_retrieval_module_for_exploration: bool,
     retrieval_mode: str = "llm",
     retrieval_top_k: int = 3,
+    layer_routing: str | None = None,
 ) -> tuple[list[Function], str, str]:
     """决定本次任务要把技能库里的哪些函数展示给 Agent（技能检索路由器）。
 
@@ -106,7 +107,8 @@ async def create_skill_library_prompt(
                 top_k=retrieval_top_k,
                 mode=retrieval_mode,  # type: ignore[arg-type]
                 apply_gate=(task["type"] != "test"),
-                layer_routing="two_tier" if task["type"] == "prod" else "flat",
+                layer_routing=layer_routing
+                or ("two_tier" if task["type"] == "prod" else "flat"),
             )
             # test 模式下必须确保待测目标函数本身可见，避免被门控或 Top-K 过滤导致无法测试
             if task["type"] == "test":

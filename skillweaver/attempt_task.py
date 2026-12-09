@@ -38,6 +38,9 @@ from skillweaver.create_skill_library_prompt import (
 from skillweaver.environment import Browser, State, make_browser
 from skillweaver.evolution.self_healer import ProductionSelfHealer
 from skillweaver.execution.fast_path import FastPathExecutor
+from skillweaver.execution.working_memory import TaskWorkingMemory
+from skillweaver.execution.skill_catalog import SkillCatalog
+from skillweaver.execution.receipt import infer_task_required_capability
 from skillweaver.exploration.loop_guard import LoopGuard
 from skillweaver.knowledge_base.knowledge_base import KnowledgeBase, load_knowledge_base
 from skillweaver.lm import LM
@@ -132,6 +135,8 @@ async def attempt_task(
     safety_policy: str = "audit",
     enable_kv_cache_context: bool = True,
     terminal_url_patterns: list[str] | None = None,
+    execution_mode: str = "codegen",
+    retrieval_layer_routing: str | None = None,
 ):
     """让 Agent 在真实浏览器上一步步把任务做完（单任务执行主循环）。
 
@@ -177,6 +182,14 @@ async def attempt_task(
     ==================================================================
     """
     global UNIQUE_FILENAME_COUNTER
+    if execution_mode not in {"codegen", "function_calling"}:
+        raise ValueError(f"Unknown execution_mode: {execution_mode}")
+    if retrieval_layer_routing not in {None, "flat", "two_tier"}:
+        raise ValueError(f"Unknown retrieval_layer_routing: {retrieval_layer_routing}")
+    if execution_mode == "function_calling" and as_reference_only:
+        raise ValueError(
+            "function_calling requires callable skills, not as_reference_only"
+        )
 
     if not os.path.exists(store_dir):
         os.makedirs(store_dir)
@@ -203,7 +216,7 @@ async def attempt_task(
     # 步骤 2：在任务开始前，检索一次与当前任务相关的已有技能（后续多步都复用这份可见技能列表）
     task_string = get_task_string(task)
     visible_functions, visible_functions_string, visible_functions_reason = (
-        await create_skill_library_prompt( # 决定把技能库里的哪些函数展示给 Agent（技能检索路由器）
+        await create_skill_library_prompt(  # 决定把技能库里的哪些函数展示给 Agent（技能检索路由器）
             task,
             knowledge_base,
             lm,
@@ -211,8 +224,28 @@ async def attempt_task(
             enable_retrieval_module_for_exploration,
             retrieval_mode=retrieval_mode,
             retrieval_top_k=retrieval_top_k,
+            **(
+                {"layer_routing": retrieval_layer_routing}
+                if retrieval_layer_routing
+                else {}
+            ),
         )
     )
+    # Two-tier retrieval ranks composites; FC must also expose the verified atomic
+    # execution layer. Keep ranked retrieval results separate for FastPath Top-1.
+    effective_layer_routing = retrieval_layer_routing or (
+        "two_tier" if task["type"] == "prod" else "flat"
+    )
+    callable_functions = visible_functions
+    if execution_mode == "function_calling" and effective_layer_routing == "two_tier":
+        by_name = {function["name"]: function for function in visible_functions}
+        for function in knowledge_base.get_functions(force_return_all=True):
+            if function["layer"] == "atomic" and knowledge_base.is_tested(
+                function["name"]
+            ):
+                by_name.setdefault(function["name"], function)
+        callable_functions = list(by_name.values())
+
     from skillweaver.evolution.utility import active_trace
     trace = active_trace.get()
     if trace is not None:
@@ -223,14 +256,44 @@ async def attempt_task(
         + ", ".join([function["name"] for function in visible_functions])
     )
 
+    skill_catalog = SkillCatalog.from_knowledge_base(knowledge_base)
+    if as_reference_only:
+        memory_visible_names = set()
+    elif execution_mode == "function_calling":
+        memory_visible_names = {f["name"] for f in callable_functions}
+    else:
+        # CodeGen also sees atomic signature indices embedded in the reference text.
+        memory_visible_names = {f["name"] for f in visible_functions}
+        memory_visible_names.update(
+            name for name in skill_catalog.profiles
+            if re.search(r"\b" + re.escape(name) + r"\s*\(", visible_functions_string)
+        )
+    working_memory = TaskWorkingMemory(
+        skill_catalog=skill_catalog,
+        visible_skill_names=memory_visible_names,
+        disabled_skill_names=disabled_function_names,
+        required_capability=infer_task_required_capability(task_string, terminal_url_patterns),
+        fallback_tool="execute_playwright_code" if execution_mode == "function_calling" and safety_policy == "audit" else None,
+    )
+    working_memory.set_initial_state(states[0].relative_url, states[0].get_axtree_string())
+
+
     with open(store_dir + "/relevant_function_prediction.json", "w") as f:
         json.dump(
             {
                 "retrieval_mode": retrieval_mode,
+                "skill_catalog": skill_catalog.to_dict(),
+                "memory_visible_skill_names": sorted(memory_visible_names),
                 "reasoning": visible_functions_reason,
                 "retrieval_trace": knowledge_base.last_retrieval_trace,
                 "functions_formatted": visible_functions_string,
                 "functions": visible_functions,
+                "effective_layer_routing": effective_layer_routing,
+                "fc_callable_function_names": (
+                    [f["name"] for f in callable_functions]
+                    if execution_mode == "function_calling"
+                    else []
+                ),
             },
             f,
             indent=2,
@@ -255,6 +318,7 @@ async def attempt_task(
             disabled_function_names=disabled_function_names,
             task_id=task_id,
             terminal_url_patterns=terminal_url_patterns,
+            execution_mode=execution_mode,
         )
         with open(os.path.join(store_dir, "fast_path.json"), "w", encoding="utf-8") as f:
             json.dump(fp_res.to_dict(), f, indent=2, ensure_ascii=False)
@@ -267,9 +331,17 @@ async def attempt_task(
                 "python_code": fp_res.python_code,
                 "terminate_with_result": fp_res.final_answer,
                 "result": fp_res.execution_result
-                or {"output": None, "exception": None, "warnings": [], "stdout": "", "recovery_results": []},
+                or {
+                    "output": None,
+                    "exception": None,
+                    "warnings": [],
+                    "stdout": "",
+                    "recovery_results": [],
+                },
                 "hotfix_events": fp_res.hotfix_events,
                 "fast_path": True,
+                "tool_calls": fp_res.tool_calls,
+                "tool_results": fp_res.tool_results,
                 "safety_decision": fp_res.safety_decision,
             }
             actions.append(fp_action)
@@ -310,6 +382,8 @@ async def attempt_task(
                     "result": fp_exec_res,
                     "hotfix_events": fp_res.hotfix_events,
                     "fast_path": True,
+                    "tool_calls": fp_res.tool_calls,
+                    "tool_results": fp_res.tool_results,
                     "safety_decision": fp_res.safety_decision,
                 }
                 actions.append(fp_action)
@@ -333,13 +407,39 @@ async def attempt_task(
                 "result": fp_exec_res,
                 "hotfix_events": fp_res.hotfix_events,
                 "fast_path": True,
+                "tool_calls": fp_res.tool_calls,
+                "tool_results": fp_res.tool_results,
                 "safety_decision": fp_res.safety_decision,
+            }
+            working_memory.set_available_skills(memory_visible_names, disabled_function_names)
+            wm_fp_update = working_memory.observe_action(
+                step=0,
+                action=handoff_action,
+                relative_url=post_fp_state.relative_url,
+                axtree_string=post_fp_state.get_axtree_string(),
+                previous_relative_url=states[-1].relative_url,
+                previous_axtree_string=states[-1].get_axtree_string(),
+            )
+            handoff_action["working_memory_snapshot"] = {
+                "primary_skill": wm_fp_update.primary_skill,
+                "receipt_class": wm_fp_update.receipt_class,
+                "status_label": wm_fp_update.status_label,
+                "failure_category": wm_fp_update.failure_category,
+                "recommended_skills": wm_fp_update.recommended_skills,
+                "recommendation_rejections": wm_fp_update.recommendation_rejections,
+                "page_changed": wm_fp_update.page_changed,
+                "active_cooldowns": wm_fp_update.active_cooldowns,
+                "rl_features": working_memory.to_rl_features(
+                    step=0, current_url=post_fp_state.relative_url
+                ),
             }
             actions.append(handoff_action)
             _dump_action_json(f"{store_dir}/000_action.json", handoff_action)
             states.append(post_fp_state)
             states[-1].save(store_dir, "001_state")
             start_step = 1
+            if wm_fp_update.escalation_warning:
+                pending_loop_warning = wm_fp_update.escalation_warning
             await aprint(
                 f"↩️ [FastPath -> SlowPath Handoff] `{fp_res.skill_name}` succeeded at "
                 f"`{post_fp_state.relative_url}` (terminal {terminal_url_patterns} not reached); "
@@ -365,6 +465,8 @@ async def attempt_task(
                         "result": fp_res.execution_result,
                         "hotfix_events": fp_res.hotfix_events,
                         "fast_path": True,
+                        "tool_calls": fp_res.tool_calls,
+                        "tool_results": fp_res.tool_results,
                         "terminal_url_early_stop": {
                             "relative_url": post_fp_state.relative_url,
                             "matched_pattern": matched_fp_terminal,
@@ -394,13 +496,39 @@ async def attempt_task(
                     "result": fp_res.execution_result,
                     "hotfix_events": fp_res.hotfix_events,
                     "fast_path": True,
+                    "tool_calls": fp_res.tool_calls,
+                    "tool_results": fp_res.tool_results,
                     "safety_decision": fp_res.safety_decision,
+                }
+                working_memory.set_available_skills(memory_visible_names, disabled_function_names)
+                wm_fp_update = working_memory.observe_action(
+                    step=0,
+                    action=handoff_action,
+                    relative_url=post_fp_state.relative_url,
+                    axtree_string=post_fp_state.get_axtree_string(),
+                    previous_relative_url=states[-1].relative_url,
+                    previous_axtree_string=states[-1].get_axtree_string(),
+                )
+                handoff_action["working_memory_snapshot"] = {
+                    "primary_skill": wm_fp_update.primary_skill,
+                    "receipt_class": wm_fp_update.receipt_class,
+                    "status_label": wm_fp_update.status_label,
+                    "failure_category": wm_fp_update.failure_category,
+                    "recommended_skills": wm_fp_update.recommended_skills,
+                    "recommendation_rejections": wm_fp_update.recommendation_rejections,
+                    "page_changed": wm_fp_update.page_changed,
+                    "active_cooldowns": wm_fp_update.active_cooldowns,
+                    "rl_features": working_memory.to_rl_features(
+                        step=0, current_url=post_fp_state.relative_url
+                    ),
                 }
                 actions.append(handoff_action)
                 _dump_action_json(f"{store_dir}/000_action.json", handoff_action)
                 states.append(post_fp_state)
                 states[-1].save(store_dir, "001_state")
                 start_step = 1
+                if wm_fp_update.escalation_warning:
+                    pending_loop_warning = wm_fp_update.escalation_warning
     else:
         start_step = 0
 
@@ -412,20 +540,69 @@ async def attempt_task(
 
         # 3.1 让 LLM 生成本步动作：要么输出 python_code（操作浏览器），要么输出 terminate_with_result（结束并交答案）
         # Generate action.
-        action = await codegen_generate(
-            lm,
-            states,
-            actions,
-            knowledge_base,
-            task_string,
-            is_eval_task=task["type"] == "prod",
-            visible_functions_string=visible_functions_string,
-            disabled_function_names=disabled_function_names,
-            as_reference_only=as_reference_only,
-            is_explore_task=(task["type"] == "explore" and enable_explore_grounding),
-            loop_warning=pending_loop_warning,
-            enable_kv_cache_context=enable_kv_cache_context,
-        )
+        working_memory.set_available_skills(memory_visible_names, disabled_function_names)
+        wm_prompt_block = working_memory.format_prompt_block()
+        active_cooldowns = working_memory.active_cooldown_skills()
+        if execution_mode == "function_calling":
+            from skillweaver.agent import tool_calling_generate
+            from skillweaver.execution.tool_dispatcher import ToolDispatcher
+
+            dispatcher = ToolDispatcher(
+                browser=browser,
+                knowledge_base=knowledge_base,
+                visible_functions=callable_functions,
+                disabled_function_names=disabled_function_names,
+                store_dir=store_dir,
+                lm=lm,
+                allow_recovery=allow_recovery,
+                safety_policy=safety_policy,
+                terminal_url_patterns=terminal_url_patterns,
+                self_healer=self_healer,
+                task_id=task_id,
+                step=step,
+                cooldown_skills=active_cooldowns,
+            )
+            if trace is not None and step == start_step:
+                # Record the atomic tools actually offered to SlowPath, not just Top-K.
+                trace.expose(
+                    [
+                        f
+                        for f in callable_functions
+                        if knowledge_base.is_tested(f["name"])
+                        and f["name"] not in disabled_function_names
+                    ]
+                )
+            action = await tool_calling_generate(
+                lm,
+                states,
+                actions,
+                task_string,
+                dispatcher,
+                loop_warning=pending_loop_warning,
+                is_explore_task=task["type"] == "explore",
+                working_memory_text=wm_prompt_block,
+            )
+        else:
+            effective_disabled = list(
+                dict.fromkeys([*disabled_function_names, *active_cooldowns.keys()])
+            )
+            action = await codegen_generate(
+                lm,
+                states,
+                actions,
+                knowledge_base,
+                task_string,
+                is_eval_task=task["type"] == "prod",
+                visible_functions_string=visible_functions_string,
+                disabled_function_names=effective_disabled,
+                as_reference_only=as_reference_only,
+                is_explore_task=(
+                    task["type"] == "explore" and enable_explore_grounding
+                ),
+                loop_warning=pending_loop_warning,
+                working_memory_text=wm_prompt_block,
+                enable_kv_cache_context=enable_kv_cache_context,
+            )
 
         if action["python_code"]:
             await aprint("⏳ Executing", step)
@@ -442,17 +619,18 @@ async def attempt_task(
             # 3.2 执行 codegen_generate 已经规范化并通过校验的同一份代码
             formatted_code = action["python_code"]
             action["formatted_code"] = formatted_code
-            action["result"] = await codegen_do(
-                browser=browser,
-                knowledge_base=knowledge_base,
-                code=formatted_code,
-                filename=f"{store_dir}/py_{step}_{suffix}.py",
-                disabled_function_names=disabled_function_names,
-                allow_recovery=allow_recovery,
-                recovery_lm=lm,
-                as_reference_only=as_reference_only,
-                safety_policy=safety_policy,  # type: ignore[arg-type]
-            )
+            if not action.get("_tool_dispatched"):
+                action["result"] = await codegen_do(
+                    browser=browser,
+                    knowledge_base=knowledge_base,
+                    code=formatted_code,
+                    filename=f"{store_dir}/py_{step}_{suffix}.py",
+                    disabled_function_names=disabled_function_names,
+                    allow_recovery=allow_recovery,
+                    recovery_lm=lm,
+                    as_reference_only=as_reference_only,
+                    safety_policy=safety_policy,  # type: ignore[arg-type]
+                )
             # Ingress-Time 外部落盘指针：超预算的大 stdout / output 写独立 JSON，供上下文裁剪引用
             offload_large_action_result(action["result"], store_dir=store_dir, step=step)
             # 检查本步执行期间是否触发了 patches.py 里的 Locator 异常恢复
@@ -462,7 +640,11 @@ async def attempt_task(
                 and len(action["result"]["recovery_results"]) > 0
             )
             # Phase 3B：生产期单步自愈 + 零 Token AST 定点热修（将成功救场的新 Locator 实时写回三态技能库）
-            if self_healer is not None and has_recovery_attempts:
+            if (
+                self_healer is not None
+                and has_recovery_attempts
+                and not action.get("_tool_dispatched")
+            ):
                 hotfix_events = self_healer.apply_recoveries(
                     action["result"]["recovery_results"],
                     task_id=task_id,
@@ -508,6 +690,37 @@ async def attempt_task(
 
         states[-1].save(store_dir, f"{step+1:03d}_state")
 
+        # 3 层 Working Memory 更新（自动追踪已试查询/已访商品 + 技能连续失败冷却 + RL 特征快照）
+        working_memory.set_available_skills(memory_visible_names, disabled_function_names)
+        wm_update = working_memory.observe_action(
+            step=step,
+            action=action,
+            relative_url=states[-1].relative_url,
+            axtree_string=states[-1].get_axtree_string(),
+            previous_relative_url=states[-2].relative_url,
+            previous_axtree_string=states[-2].get_axtree_string(),
+        )
+        action["working_memory_snapshot"] = {
+            "primary_skill": wm_update.primary_skill,
+            "receipt_class": wm_update.receipt_class,
+            "status_label": wm_update.status_label,
+            "failure_category": wm_update.failure_category,
+            "recommended_skills": wm_update.recommended_skills,
+            "recommendation_rejections": wm_update.recommendation_rejections,
+            "page_changed": wm_update.page_changed,
+            "active_cooldowns": wm_update.active_cooldowns,
+            "newly_cooled_down": wm_update.newly_cooled_down,
+            "rl_features": working_memory.to_rl_features(
+                step=step, current_url=states[-1].relative_url
+            ),
+        }
+        _dump_action_json(f"{store_dir}/{step:03d}_action.json", action)
+        if wm_update.newly_cooled_down:
+            await aprint(
+                f"🧊 [WorkingMemory Cooldown] Cooling down {wm_update.newly_cooled_down} "
+                f"after repeated `{wm_update.status_label}` receipts."
+            )
+
         execution_exception = action.get("result", {}).get("exception")
         if execution_exception and execution_exception.get("type") == "SafetyPolicyBlocked":
             await aprint("🛑 Stopping task after SafetyGate blocked a skill call.")
@@ -536,7 +749,10 @@ async def attempt_task(
             )
             break
 
-        # 无进展死循环检测（软警告纠偏 -> 硬熔断止损）
+        # 无进展死循环检测（软警告纠偏 -> 硬熔断止损，融合语义失败连击信号）
+        next_warning_parts: list[str] = []
+        if wm_update.escalation_warning:
+            next_warning_parts.append(wm_update.escalation_warning)
         if loop_guard is not None and action["python_code"]:
             had_exception = (
                 "result" in action and action["result"].get("exception") is not None
@@ -547,21 +763,32 @@ async def attempt_task(
                 relative_url=states[-1].relative_url,
                 axtree_string=states[-1].get_axtree_string(),
                 had_exception=had_exception,
+                semantic_failure_signature=wm_update.semantic_failure_signature,
+                allow_unchanged_state=wm_update.void_return_allowed,
             )
-            if decision.status == "warn":
-                pending_loop_warning = decision.warning_message
+            if decision.status == "warn" and decision.warning_message:
+                next_warning_parts.append(decision.warning_message)
                 await aprint(f"⚠️ {decision.warning_message}")
             elif decision.status == "abort":
                 action["loop_guard_abort"] = decision.abort_reason
                 _dump_action_json(f"{store_dir}/{step:03d}_action.json", action)
                 await aprint(f"🛑 {decision.abort_reason}")
                 break
-            else:
-                pending_loop_warning = None
+        pending_loop_warning = (
+            "\n\n".join(next_warning_parts) if next_warning_parts else None
+        )
 
     if loop_guard is not None and loop_guard.events:
         with open(f"{store_dir}/loop_guard.json", "w") as f:
             json.dump(loop_guard.events, f, indent=2, ensure_ascii=False)
+
+    if (
+        working_memory.tried_queries
+        or working_memory.visited_entities
+        or working_memory.events
+    ):
+        with open(f"{store_dir}/working_memory.json", "w", encoding="utf-8") as f:
+            json.dump(working_memory.to_dict(), f, indent=2, ensure_ascii=False)
 
     with open(f"{store_dir}/trajectory_pretty.txt", "w") as f:
         string = codegen_trajectory_to_string(
@@ -582,6 +809,7 @@ def cli(
     knowledge_base_path_prefix: Optional[str] = None,
     max_steps: int = 10,
     headless: bool = False,
+    execution_mode: str = "codegen",
 ):
     """命令行入口：手动跑一个任务，看 Agent 能不能自己完成（调试/演示用）。
 
@@ -704,6 +932,7 @@ def cli(
                     max_steps=max_steps,
                     knowledge_base=knowledge_base,
                     store_dir=log_dir,
+                    execution_mode=execution_mode,
                 )
                 await browser.close()
         try:

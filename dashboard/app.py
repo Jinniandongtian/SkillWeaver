@@ -14,8 +14,11 @@ import sys
 import tempfile
 import time
 import threading
+from uuid import uuid4
 from pathlib import Path
 from typing import Literal, Optional
+
+from skillweaver.util.job_progress import latest_progress
 
 import dotenv
 import requests
@@ -109,11 +112,13 @@ class JobManager:
             self._utility_config_path.unlink(missing_ok=True)
             self._utility_config_path = None
         log_tail = ""
+        progress = None
         if self.log_file_path and os.path.exists(self.log_file_path):
             try:
                 with open(self.log_file_path, "r", encoding="utf-8", errors="ignore") as f:
                     lines = f.readlines()
                 log_tail = "".join(lines[-80:])
+                progress = latest_progress(lines)
             except Exception:
                 log_tail = ""
         return {
@@ -123,6 +128,7 @@ class JobManager:
             "returncode": returncode,
             "command": self.cmd_display,
             "log_tail": log_tail,
+            "progress": progress,
         }
 
 
@@ -214,6 +220,7 @@ class StartJobRequest(BaseModel):
     job_type: Literal["explore", "eval", "eval_webshop", "attempt"]
     out_name: Optional[str] = None
     lm_name: Optional[str] = None
+    temperature: Optional[float] = Field(default=None, ge=0, le=2, allow_inf_nan=False)
     iterations: int = Field(default=6, ge=1, le=50)
     num_tasks: int = Field(default=10, ge=1, le=100)
     target_url: Optional[str] = None
@@ -239,6 +246,7 @@ class StartJobRequest(BaseModel):
     enable_fast_path: bool = False
     safety_policy: Literal["audit", "dry_run", "strict"] = "audit"
     enable_kv_cache_context: bool = True
+    execution_mode: Literal["codegen", "function_calling"] = "codegen"
 
 
 class RollbackRequest(BaseModel):
@@ -364,6 +372,13 @@ def api_models():
         detail = f"7B / 纯文本 / {quantization}" if quantization else "7B / 纯文本"
         _add("Qwen/Qwen2.5-Coder-7B-Instruct", f"Hugging Face · Qwen2.5-Coder-7B-Instruct（{detail}）", "huggingface")
 
+    if os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_API_KEY"):
+        _add(
+            "Qwen/Qwen3.5-9B:deepinfra",
+            "Hugging Face · Qwen3.5-9B（DeepInfra / 托管 API）",
+            "huggingface",
+        )
+
     if os.getenv("SILICONFLOW_API_KEY"):
         _add("Qwen/Qwen3.5-9B", "硅基流动 · Qwen3.5-9B（9B / 文本评测 / 非思考）", "siliconflow")
 
@@ -442,6 +457,34 @@ def api_tasks():
 @app.get("/api/eval-runs")
 def api_eval_runs():
     return {"evals": list_eval_runs()}
+
+
+@app.delete("/api/eval-runs/{run_name}")
+def api_delete_eval_run(run_name: str):
+    """Remove a finished evaluation from the dashboard; retain files in a trash directory."""
+    with STATE_LOCK:
+        name = _validate_safe_dir_name(run_name, "run_name")
+        if job_manager.is_running():
+            raise HTTPException(status_code=409, detail="请等待当前任务结束或先停止任务，再删除实验。")
+        root = LOGS_DIR.resolve()
+        source = root / name
+        if source.is_symlink() or source.resolve().parent != root:
+            raise HTTPException(status_code=400, detail="不能删除符号链接或 logs 外的目录。")
+        if not source.is_dir():
+            raise HTTPException(status_code=404, detail="实验不存在或已删除。")
+        try:
+            summary = json.loads((source / "summary.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise HTTPException(status_code=400, detail="该目录不是有效的评估实验。")
+        if not isinstance(summary, dict) or not isinstance(summary.get("details"), list):
+            raise HTTPException(status_code=400, detail="该目录不是有效的评估实验。")
+        trash = root / ".deleted_evals"
+        if trash.is_symlink():
+            raise HTTPException(status_code=400, detail="回收目录不能是符号链接。")
+        trash.mkdir(exist_ok=True)
+        target = trash / f"{name}_{time.time_ns()}_{uuid4().hex[:8]}"
+        source.rename(target)
+        return {"ok": True, "name": name, "archived_to": str(target.relative_to(root))}
 
 
 @app.get("/api/mcp/tools")
@@ -618,6 +661,8 @@ def api_jobs_start(req: StartJobRequest):
             req.safety_policy,
             "--enable-kv-cache-context" if req.enable_kv_cache_context else "--no-enable-kv-cache-context",
         ]
+        if req.temperature is not None:
+            cmd.extend(["--temperature", str(req.temperature)])
         if lm_name:
             cmd.extend(["--lm-name", lm_name])
         if req.ui_version in ("v1", "v2"):
@@ -643,8 +688,12 @@ def api_jobs_start(req: StartJobRequest):
             "--enable-self-heal" if req.enable_self_heal else "--no-enable-self-heal",
             "--enable-fast-path" if req.enable_fast_path else "--no-enable-fast-path",
             "--enable-kv-cache-context" if req.enable_kv_cache_context else "--no-enable-kv-cache-context",
+            "--execution-mode",
+            req.execution_mode,
             "--auto-server",
         ]
+        if req.temperature is not None:
+            cmd.extend(["--temperature", str(req.temperature)])
         if lm_name:
             cmd.extend(["--lm-name", lm_name])
         if kb_prefix:

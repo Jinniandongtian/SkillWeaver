@@ -11,6 +11,7 @@
   .venv/bin/python eval_baseline.py --kb-prefix logs/explore_mock_ops_v3/iter_7/kb_post --out-dir logs/eval_exp3c_uiv2_self_heal --ui-version v2 --retrieval-mode hybrid_rerank --enable-loop-guard --allow-recovery --enable-self-heal
 """
 
+from skillweaver.util.job_progress import JobProgress
 import asyncio
 import json
 import os
@@ -32,7 +33,7 @@ from skillweaver.environment.patches import apply_patches
 from skillweaver.evolution.self_healer import ProductionSelfHealer
 from skillweaver.evolution.versioned_store import VersionedSkillStore
 from skillweaver.knowledge_base.knowledge_base import KnowledgeBase, load_knowledge_base
-from skillweaver.lm import LM
+from skillweaver.lm import LM, resolve_lm_temperature
 from skillweaver.util.perfmon import monitor
 
 dotenv.load_dotenv(override=True)
@@ -86,9 +87,11 @@ async def run_eval(
     fast_path_min_prob: float = 0.70,
     safety_policy: str = "audit",
     enable_kv_cache_context: bool = True,
+    temperature: Optional[float] = None,
 ):
     if enable_self_heal:
         raise ValueError("Formal evaluation is read-only. Run skill healing and pruning in exploration.")
+    temperature = resolve_lm_temperature(temperature)
     kb = load_knowledge_base(kb_prefix) if kb_prefix else KnowledgeBase()
     os.makedirs(out_dir, exist_ok=True)
     apply_patches()
@@ -111,7 +114,7 @@ async def run_eval(
     effective_allow_recovery = bool(allow_recovery or enable_self_heal)
 
     tasks = json.load(open("mock_ops_admin/tasks.json"))
-    lm = LM(lm_name)
+    lm = LM(lm_name, default_kwargs={"temperature": temperature} if temperature is not None else {})
     if kb_prefix:
         kb.hide_unverified = True
 
@@ -126,8 +129,10 @@ async def run_eval(
         )
 
     results = []
+    progress = JobProgress(len(tasks), "题")
     async with async_playwright() as p:
         for item in tasks:
+            progress.begin(item["task_id"] if "task_id" in item else item["id"])
             requests.post(f"{base_url}/__admin/reset", timeout=5)
             monitor.reset()
             t0 = time.time()
@@ -189,6 +194,7 @@ async def run_eval(
                 "safety_blocked": safety_blocked,
             }
             results.append(rec)
+            progress.finish(item["task_id"] if "task_id" in item else item["id"])
             print(
                 f"{item['id']} | ui={active_ui_version} | ok={ok} | steps={len(actions)} "
                 f"| time={elapsed}s | tokens={tokens} (cache={cached_tokens}) | fast={fp_hit} | recov={recov_cnt} | hotfix={hotfix_cnt}"
@@ -206,6 +212,7 @@ async def run_eval(
     summary = {
         "kb_prefix": kb_prefix,
         "lm_name": lm_name,
+        "temperature": temperature,
         "ui_version": active_ui_version,
         "retrieval_mode": retrieval_mode,
         "enable_loop_guard": enable_loop_guard,
@@ -252,6 +259,7 @@ def cli(
     fast_path_min_prob: float = 0.70,
     safety_policy: str = "audit",
     enable_kv_cache_context: bool = True,
+    temperature: Optional[float] = None,
 ):
     exit_code = 0
     try:
@@ -260,6 +268,7 @@ def cli(
                 base_url=base_url,
                 kb_prefix=kb_prefix,
                 lm_name=lm_name,
+                temperature=temperature,
                 out_dir=out_dir,
                 max_steps=max_steps,
                 enable_loop_guard=enable_loop_guard,

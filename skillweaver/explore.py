@@ -13,6 +13,7 @@ Generating trajectories with an exploration loop. This is a revision of the prio
 建议阅读顺序：先看 _run_explore_iteration()（核心单轮逻辑） -> 再看 _choose_explore_task() / _choose_test_task() -> 最后看 explore()（多 worker 并发调度）。
 """
 
+from skillweaver.util.job_progress import JobProgress
 import ast
 import copy
 from skillweaver.evolution.utility import SkillUtility, SkillTrace, UtilityConfig, active_trace
@@ -1179,6 +1180,7 @@ async def explore(
     # 信号量限制并发轮数，避免同时启动超过 num_workers 个迭代
     worker_semaphore = asyncio.Semaphore(num_workers)
     global_iter_num = 0
+    progress = JobProgress(iterations, "轮")
 
     async def _find_worker_and_run_iteration():
         """领取一个空闲 worker 并执行一轮迭代，结束后归还 worker。"""
@@ -1189,6 +1191,7 @@ async def explore(
             # 轮次编号在并发下也必须唯一，故用 nonlocal 计数器而非循环变量
             iteration = global_iter_num
             global_iter_num += 1
+            progress.begin(f"iter_{iteration}")
 
             worker_idx = worker_availabilities.index(True)
             worker_availabilities[worker_idx] = False
@@ -1228,6 +1231,7 @@ async def explore(
             finally:
                 # 无论成功失败都要归还 worker，否则后续轮次会拿不到浏览器
                 worker_availabilities[worker_idx] = True
+                progress.finish(f"iter_{iteration}")
 
     async with async_playwright() as playwright:
         browsers = await make_browsers(

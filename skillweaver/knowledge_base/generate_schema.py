@@ -77,7 +77,7 @@ def generate_schema(
     Given a Python Abstract Syntax Tree for a function declaration, generate a dictionary of argname -> JSON schema.
     """
     # Remove the `page` parameter, because it is provided by us.
-    all_args = list(func.args.args)
+    all_args = [*func.args.posonlyargs, *func.args.args]
     defaults = list(func.args.defaults)
     pad = len(all_args) - len(defaults)
     aligned_defaults: list[ast.expr | None] = [None] * pad + defaults
@@ -118,7 +118,7 @@ def _coerce_value(val: Any, schema: dict) -> Any:
                 return True
             if low in ("false", "0", "no", ""):
                 return False
-        return bool(val)
+        return val
 
     if t == "integer":
         if isinstance(val, bool):
@@ -126,11 +126,12 @@ def _coerce_value(val: Any, schema: dict) -> Any:
         if isinstance(val, int):
             return val
         if isinstance(val, float):
-            return int(val)
+            return int(val) if val.is_integer() else val
         if isinstance(val, str):
             cleaned = val.strip().replace(",", "")
             try:
-                return int(float(cleaned))
+                number = float(cleaned)
+                return int(number) if number.is_integer() else val
             except ValueError:
                 return val
         return val

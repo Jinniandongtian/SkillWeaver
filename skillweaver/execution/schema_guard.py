@@ -129,7 +129,7 @@ def _make_domain_validator(field_name: str, is_required: bool):
 def build_pydantic_model_for_skill(fn_source: str) -> tuple[str, type[BaseModel], list[str]]:
     """从 Skill 源码动态构造 Pydantic v2 参数契约模型。"""
     fn = _parse_skill_fn(fn_source)
-    args = [a for a in fn.args.args if a.arg != "page"]
+    args = [a for a in [*fn.args.posonlyargs, *fn.args.args] if a.arg != "page"]
     defaults = fn.args.defaults
     num_required = len(args) - len(defaults)
 
@@ -150,6 +150,8 @@ def build_pydantic_model_for_skill(fn_source: str) -> tuple[str, type[BaseModel]
 
     # 同时支持 kwonlyargs
     for kw_arg, kw_def in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+        if kw_arg.arg == "page":
+            continue
         py_type = _resolve_annotation(kw_arg.annotation)
         if kw_def is None:
             fields[kw_arg.arg] = (py_type, ...)

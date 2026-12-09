@@ -203,27 +203,45 @@ async def embed(string: str):
     return embed
 
 
-def get_openai_responses_tool_param(function: Function) -> FunctionToolParam:
+def get_openai_responses_tool_param(
+    function: Function, strict: bool = False
+) -> FunctionToolParam:
     return {
-        "name": function["name"],
-        # TODO: We can omit arguments from the docstring if we already attach descriptions to each element.
-        "description": prune_docstring(function["docstring"]),
-        "strict": True,
-        "parameters": get_json_schema_from_function(function),
         "type": "function",
+        **get_openai_chat_tool_param(function, strict=strict)["function"],
     }
 
 
-def get_openai_chat_tool_param(function: Function) -> ChatCompletionToolParam:
+def get_openai_chat_tool_param(
+    function: Function, strict: bool = False
+) -> ChatCompletionToolParam:
+    from skillweaver.execution.schema_guard import build_skill_json_schema
+    from skillweaver.execution.receipt import infer_skill_capability
+    from skillweaver.knowledge_base.skill_card import (
+        extract_arg_summaries,
+        build_skill_views,
+    )
+
+    schema = build_skill_json_schema(function["source"])
+    for name, description in extract_arg_summaries(
+        function.get("docstring", "")
+    ).items():
+        if name in schema["properties"]:
+            schema["properties"][name]["description"] = description
+    capability = infer_skill_capability(
+        function["name"],
+        source=function["source"],
+        docstring=function.get("docstring", ""),
+    )
     return {
+        "type": "function",
         "function": {
             "name": function["name"],
-            # TODO: We can omit arguments from the docstring if we already attach descriptions to each element.
-            "description": prune_docstring(function["docstring"]),
-            "strict": True,
-            "parameters": get_json_schema_from_function(function),
+            "strict": strict,
+            "parameters": schema,
+            "description": f"[layer={function.get('layer', 'composite')} capability={capability}] "
+            + build_skill_views(function["source"])[0],
         },
-        "type": "function",
     }
 
 
@@ -740,15 +758,29 @@ class KnowledgeBase:
     def get_untested_functions(self) -> list[Function]:
         return [f for f in self.get_functions() if not self.is_tested(f["name"])]
 
-    def get_tools_for_openai(self) -> list[ChatCompletionToolParam]:
+    def get_openai_tools(
+        self, visible_functions=None, disabled_function_names=None, strict=False
+    ):
+        disabled = set(disabled_function_names or [])
+        visible = (
+            None
+            if visible_functions is None
+            else {f["name"] for f in visible_functions}
+        )
         return [
-            get_openai_chat_tool_param(function) for function in self.get_functions()
+            get_openai_chat_tool_param(f, strict=strict)
+            for f in self.get_functions()
+            if self.is_tested(f["name"])
+            and f["name"] not in disabled
+            and (visible is None or f["name"] in visible)
         ]
+
+    def get_tools_for_openai(self) -> list[ChatCompletionToolParam]:
+        return self.get_openai_tools()
 
     def get_tools_for_openai_responses(self) -> list[FunctionToolParam]:
         return [
-            get_openai_responses_tool_param(function)
-            for function in self.get_functions()
+            {"type": "function", **tool["function"]} for tool in self.get_openai_tools()
         ]
 
     def get_functions_string(
@@ -1052,7 +1084,7 @@ for function_name in {function_names}:
         for function_name, function in parsed_functions.items():
             if function_name not in function_names:
                 continue
-            
+
             function_ast = ast.parse(function["source"]).body[0]
             assert isinstance(function_ast, (ast.FunctionDef, ast.AsyncFunctionDef))
 
